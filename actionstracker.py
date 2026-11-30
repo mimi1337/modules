@@ -529,6 +529,8 @@ class HardActionsTrackerMod(loader.Module):
             if run.get("status") not in ("queued", "in_progress", "waiting", "pending", "requested"):
                 continue
             key = self._run_key(run)
+            if "{}#{}".format(repository, run.get("id")) in self._tracked_runs():
+                continue
             if key not in known_set:
                 await self._announce_running(repository, run, current, repositories)
 
@@ -537,6 +539,11 @@ class HardActionsTrackerMod(loader.Module):
             if not self._completed(run):
                 continue
             key = self._run_key(run)
+            if "{}#{}".format(repository, run.get("id")) in self._tracked_runs():
+                if key in active:
+                    active.pop(key, None)
+                    self._save_repos(repositories)
+                continue
             if key in known_set:
                 if key in active:
                     active.pop(key, None)
@@ -654,7 +661,7 @@ class HardActionsTrackerMod(loader.Module):
                         ("✅ Отслеживаю именно запуск <code>#{}</code>.\n"
                          "📦 <code>{}</code>\n"
                          "⏳ Статус: <b>{}</b>\n"
-                         "Уведомление о ходе сборки отправлено в Избранное.").format(
+                         "Сообщение о запуске отправлено в Избранное.").format(
                             run_target[1], self._esc(run_target[0]),
                             self._esc(run.get("conclusion") or run.get("status")),
                         ) if created else "ℹ️ Этот запуск уже отслеживается."
