@@ -62,12 +62,11 @@ class HardActionsTrackerMod(loader.Module):
     @staticmethod
     def _repo_key(value):
         name = value.strip()
-        name = name.removeprefix("https://github.com/") if hasattr(str, "removeprefix") else (
-            name[len("https://github.com/"):] if name.startswith("https://github.com/") else name
-        )
-        name = name.strip("/").removesuffix(".git") if hasattr(str, "removesuffix") else (
-            name.strip("/")[:-4] if name.strip("/").endswith(".git") else name.strip("/")
-        )
+        if name.startswith("https://github.com/"):
+            name = name[len("https://github.com/"):]
+        name = name.strip("/")
+        if name.endswith(".git"):
+            name = name[:-4]
         if not HardActionsTrackerMod.REPO_RE.fullmatch(name):
             raise ValueError("Репозиторий должен быть вида owner/repo")
         return name
@@ -454,7 +453,20 @@ class HardActionsTrackerMod(loader.Module):
                         datetime.timezone.utc).isoformat(),
                     "html_url": "",
                 }
-                await self._notify("DEMO/ActionsTracker", example)
+                if args[1] == "failure":
+                    await self._client.send_message(
+                        "me",
+                        "❌ <b>ТЕСТ: СБОРКА РАЗВАЛИЛАСЬ!</b>\n\n"
+                        "📦 Репозиторий: <code>DEMO/ActionsTracker</code>\n"
+                        "⚙️ Workflow: <b>Test workflow</b>\n"
+                        "📌 Статус: <b>failure</b>\n"
+                        "<b>Причина:</b> <code>Job: build / Шаг: Compile</code>\n"
+                        "<b>Фрагмент лога:</b>\n"
+                        "<pre>error: demo compilation failed (тестовое уведомление)</pre>",
+                        parse_mode="html", link_preview=False
+                    )
+                else:
+                    await self._notify("DEMO/ActionsTracker", example)
                 await utils.answer(message, "✅ Тест отправлен в Избранное.")
                 return
             raise ValueError("Неизвестная команда. Справка: .gact help")
