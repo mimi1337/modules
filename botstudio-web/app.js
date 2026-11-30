@@ -1,203 +1,255 @@
 "use strict";
-// BotStudio Local: GitHub Pages cannot execute bots or protect public HTML.
-// All editor state is AES-GCM encrypted in this browser with a password.
+/* BotStudio Python Workspace — @hardst1ly. Files are encrypted locally. */
 const $ = id => document.getElementById(id);
-const KEY = "botstudio_encrypted_v1";
-const enc = new TextEncoder(), dec = new TextDecoder();
-let state = {bots:[]}, passphrase = "", selected = "", tab = "commands";
-const e = (t,cl,txt) => {const n=document.createElement(t); if(cl)n.className=cl;if(txt!==undefined)n.textContent=txt;return n};
-const btn = (text,handler,cl="btn")=>{const b=e("button",cl,text);b.type="button";b.onclick=handler;return b};
-const b64 = a => btoa(String.fromCharCode(...a));
-const from64 = s => Uint8Array.from(atob(s),x=>x.charCodeAt(0));
-async function keyFor(pass,salt){
- const base=await crypto.subtle.importKey("raw",enc.encode(pass),"PBKDF2",false,["deriveKey"]);
- return crypto.subtle.deriveKey({name:"PBKDF2",salt,iterations:220000,hash:"SHA-256"},base,
- {name:"AES-GCM",length:256},false,["encrypt","decrypt"]);
+const DB = "botstudio_python_workspace_v1";
+const encoder = new TextEncoder(), decoder = new TextDecoder();
+const ALLOWED = /^[a-zA-Z0-9А-Яа-яЁё_. -]{1,100}$/;
+let project = {files:{"main.py":"print('Hello from BotStudio! 🐍')\n"},entry:"main.py"};
+let password = "", active = "main.py", runner = null, running = false;
+let saveTimer = null, saveSeq = Promise.resolve();
+const MAX_FILE = 750000, MAX_TOTAL = 1900000;
+
+function cleanName(name) {
+  name = String(name || "").trim();
+  if (!ALLOWED.test(name) || name==="." || name===".." || name.startsWith(".")) {
+    throw Error("Имя: буквы, цифры, пробел, _, -, точка; без папок (до 100 символов)");
+  }
+  if (!/\.(py|txt|json|md|csv)$/i.test(name))
+    throw Error("Допустимые расширения: .py, .txt, .json, .md, .csv");
+  return name;
 }
-async function seal(obj,pass){
- const salt=crypto.getRandomValues(new Uint8Array(16)),iv=crypto.getRandomValues(new Uint8Array(12));
- const key=await keyFor(pass,salt);
- const cipher=await crypto.subtle.encrypt({name:"AES-GCM",iv},key,enc.encode(JSON.stringify(obj)));
- return JSON.stringify({v:1,s:b64(salt),i:b64(iv),d:b64(new Uint8Array(cipher))});
+function bytes(text){return encoder.encode(text).byteLength}
+function totalSize(files){return Object.values(files).reduce((v,s)=>v+bytes(s),0)}
+const from64 = s => Uint8Array.from(atob(s), c=>c.charCodeAt(0));
+const to64 = u => btoa(Array.from(u, x=>String.fromCharCode(x)).join(""));
+async function derive(secret,salt){
+  const base=await crypto.subtle.importKey("raw",encoder.encode(secret),"PBKDF2",false,["deriveKey"]);
+  return crypto.subtle.deriveKey({name:"PBKDF2",salt,iterations:220000,hash:"SHA-256"},base,
+    {name:"AES-GCM",length:256},false,["encrypt","decrypt"]);
 }
-async function unseal(blob,pass){
- const o=JSON.parse(blob);
- if(o.v!==1||!o.s||!o.i||!o.d)throw Error("Неверный формат");
- const key=await keyFor(pass,from64(o.s));
- const plain=await crypto.subtle.decrypt({name:"AES-GCM",iv:from64(o.i)},key,from64(o.d));
- const data=JSON.parse(dec.decode(plain));
- if(!Array.isArray(data.bots))throw Error("Повреждённые данные");
- return data;
+async function encrypt(value,secret){
+  const salt=crypto.getRandomValues(new Uint8Array(16)),iv=crypto.getRandomValues(new Uint8Array(12));
+  const key=await derive(secret,salt);
+  const ciphertext=await crypto.subtle.encrypt({name:"AES-GCM",iv},key,encoder.encode(JSON.stringify(value)));
+  return JSON.stringify({v:1,s:to64(salt),i:to64(iv),d:to64(new Uint8Array(ciphertext))});
 }
-const message=(txt,good=false)=>{
- const n=$("notice");n.textContent=txt;n.className="banner"+(good?" success":"");
+async function decrypt(payload,secret){
+  const data=JSON.parse(payload);
+  if(data.v!==1)throw Error("Unknown version");
+  const key=await derive(secret,from64(data.s));
+  const decoded=await crypto.subtle.decrypt({name:"AES-GCM",iv:from64(data.i)},key,from64(data.d));
+  const parsed=JSON.parse(decoder.decode(decoded));
+  if(!parsed||typeof parsed.files!=="object"||Array.isArray(parsed.files))throw Error("Bad data");
+  const files=Object.create(null);
+  for(const [name,text] of Object.entries(parsed.files)){
+    cleanName(name);
+    if(typeof text!=="string"||bytes(text)>MAX_FILE)throw Error("Bad file");
+    files[name]=text;
+  }
+  if(totalSize(files)>MAX_TOTAL)throw Error("Project too large");
+  return {files,entry:parsed.entry};
+}
+function status(text){ $("save-state").textContent=text }
+function persist(){
+  if(!password)return Promise.resolve();
+  const snapshot=JSON.parse(JSON.stringify(project));
+  if(totalSize(snapshot.files)>MAX_TOTAL){status("⚠️ Лимит 1.9 МБ");return Promise.reject(Error("Достигнут общий лимит 1.9 МБ"))}
+  status("Сохранение...");
+  // Serialize saves in order, so old async PBKDF2 calls never overwrite newer data.
+  saveSeq=saveSeq.catch(()=>{}).then(async()=>{
+    const crypt=await encrypt(snapshot,password);
+    localStorage.setItem(DB,crypt);
+    status("✓ Сохранено локально");
+  });
+  return saveSeq;
+}
+function scheduleSave(){
+  status("● Не сохранено");
+  clearTimeout(saveTimer);
+  saveTimer=setTimeout(()=>persist().catch(e=>status("Ошибка сохранения: "+e.message)),650);
+}
+function flushEdits(){
+  if(!Object.prototype.hasOwnProperty.call(project.files,active))return;
+  const text=$("editor").value;
+  if(bytes(text)>MAX_FILE)throw Error("Файл больше 750 КБ");
+  project.files[active]=text;
+}
+function consoleLine(text,type="info"){
+  const c=$("console");
+  if(c.textContent==="Готов к запуску Python.")c.textContent="";
+  const span=document.createElement("span");
+  span.className=type;
+  span.textContent=text+"\n";
+  c.append(span);
+  // Avoid letting large outputs consume unlimited browser memory.
+  while(c.textContent.length>120000 && c.firstChild)c.firstChild.remove();
+  c.scrollTop=c.scrollHeight;
+}
+function updateFiles(){
+  const list=$("files");list.replaceChildren();
+  for(const name of Object.keys(project.files).sort((a,b)=>a.localeCompare(b))){
+    const button=document.createElement("button");button.className="file"+(name===active?" active":"");
+    button.type="button";
+    const icon=document.createElement("span");icon.className="mark";
+    icon.textContent=name.endsWith(".py")?"🐍":"📄";
+    const label=document.createElement("span");label.className="name";label.textContent=name;
+    button.append(icon,label);
+    button.onclick=()=>selectFile(name);
+    list.append(button);
+  }
+  if(!Object.keys(project.files).length)list.textContent="Файлов пока нет.";
+}
+function selectFile(name){
+  if(!Object.prototype.hasOwnProperty.call(project.files,name))return;
+  try{flushEdits()}catch(e){alert(e.message);return}
+  active=name;
+  $("editor").value=project.files[name];
+  $("active-filename").textContent=name;
+  $("run").disabled=running||!name.endsWith(".py");
+  $("delete").disabled=running;
+  $("rename").disabled=running;
+  updateFiles();
+}
+function refreshRunUI(){
+  $("run").disabled=running||!active.endsWith(".py");
+  $("stop").disabled=!running;
+  $("delete").disabled=running;
+  $("rename").disabled=running;
+  $("new-file").disabled=running;
+  $("upload-file").disabled=running;
+  $("runtime").textContent=running?"● Python работает":"● Не запущено";
+}
+async function createFile(name,text=""){
+  name=cleanName(name);
+  if(Object.prototype.hasOwnProperty.call(project.files,name))throw Error("Файл уже существует");
+  if(bytes(text)>MAX_FILE||totalSize(project.files)+bytes(text)>MAX_TOTAL)throw Error("Слишком большой файл/проект");
+  flushEdits();
+  project.files[name]=text;selectFile(name);await persist();
+}
+async function start(){
+  if(running)return;
+  try{
+    flushEdits();
+    if(!active.endsWith(".py"))throw Error("Выбери .py-файл для запуска");
+    await persist();
+    $("console").replaceChildren();
+    consoleLine("▶ Запуск "+active+"...","info");
+    runner=new Worker("./worker.js?v=20261130-runner1");
+    running=true;refreshRunUI();
+    runner.onmessage=event=>{
+      const {type,value}=event.data||{};
+      if(type==="stdout")consoleLine(value,"ok");
+      else if(type==="stderr")consoleLine(value,"err");
+      else if(type==="status"){$("runtime").textContent="● "+value;consoleLine(value,"info")}
+      else if(type==="error")consoleLine("Ошибка: "+value,"err");
+      else if(type==="exit")consoleLine(value,"ok");
+      else if(type==="done")stop(false);
+    };
+    runner.onerror=event=>{
+      consoleLine("Ошибка выполнения: "+event.message,"err");
+      stop(false);
+    };
+    runner.postMessage({type:"run",files:project.files,entry:active});
+  }catch(e){consoleLine("Ошибка запуска: "+e.message,"err");stop(false)}
+}
+function stop(manual=true){
+  if(runner){runner.terminate();runner=null}
+  if(running&&manual)consoleLine("■ Остановлено пользователем.","warn");
+  running=false;refreshRunUI();
+}
+$("login-form").onsubmit=async ev=>{
+  ev.preventDefault();
+  const secret=$("password").value;
+  if(secret.length<12){$("message").textContent="Минимум 12 символов.";return}
+  $("login-button").disabled=true;$("message").textContent="Расшифровка...";
+  try{
+    if(!crypto.subtle)throw Error("Нужен HTTPS и поддержка WebCrypto");
+    const stored=localStorage.getItem(DB);
+    const loaded=stored?await decrypt(stored,secret):null;
+    if(loaded)project=loaded;
+    password=secret;
+    if(!stored)await persist();
+    $("password").value="";
+    $("login").classList.add("hidden");
+    $("workspace").classList.remove("hidden");
+    active=Object.keys(project.files).includes(project.entry)?project.entry:Object.keys(project.files)[0]||"";
+    if(active)selectFile(active);else{ $("editor").value="";updateFiles() }
+    refreshRunUI();
+  }catch(e){$("message").textContent="Неверный пароль или повреждённое хранилище: "+e.message}
+  finally{$("login-button").disabled=false}
 };
-async function save(){
- if(!passphrase)throw Error("Сначала войди");
- localStorage.setItem(KEY,await seal(state,passphrase));
- message("💾 Сохранено в этом браузере (AES-GCM).",true);
-}
-function modal(title,fields,onSave){
- $("modalTitle").textContent=title;
- const root=$("fields");root.replaceChildren();
- const inputs={};
- for(const f of fields){
-  const input=e(f.multi?"textarea":"input"),label=e("label","",f.label);
-  input.value=f.value||"";input.placeholder=f.placeholder||"";input.maxLength=f.max||3000;
-  if(f.password)input.type="password";
-  root.append(label,input);inputs[f.name]=input;
- }
- $("modalForm").onsubmit=async ev=>{
-  ev.preventDefault();const v={};for(const [k,input] of Object.entries(inputs))v[k]=input.value.trim();
-  try{await onSave(v);await save();$("modal").close();render()}catch(err){alert(err.message)}
- };
- $("modal").showModal();
-}
-$("closeModal").onclick=()=>$("modal").close();
-function bot(){return state.bots.find(x=>x.id===selected)}
-function mkPanel(title){const p=e("div","panel");p.append(e("h2","",title));return p}
-function render(){
- const list=$("bots");list.replaceChildren();
- if(!state.bots.length)list.append(e("p","muted","Пока нет проектов."));
- for(const b of state.bots){
-  const row=btn("🤖 "+b.name,()=>{selected=b.id;tab="commands";render()},"bot"+(b.id===selected?" active":""));
-  row.append(e("div","muted mono",b.username?"@"+b.username:"Локальный проект"));
-  list.append(row);
- }
- const work=$("workspace");work.replaceChildren();const b=bot();
- if(!b){work.append(e("div","panel empty","Создай проект бота. Его можно экспортировать в JSON."));return}
- const h=mkPanel(b.name),info=e("div","row between");
- info.append(e("span","muted","Локальный конструктор · не запускает бота"),
- btn("✏️ Имя",()=>modal("Переименовать",[{name:"name",label:"Название",value:b.name,max:80},{name:"username",label:"Username (необязательно)",value:b.username,max:64}],async v=>{
-  if(!v.name)throw Error("Название обязательно");
-  b.name=v.name;b.username=v.username;
- })));
- h.append(info);work.append(h);
- const tabs=e("div","tabs");
- for(const [k,t] of [["commands","⚡ Команды"],["buttons","🔘 Кнопки"],["settings","⚙️ Данные"]])
- tabs.append(btn(t,()=>{tab=k;render()},"btn"+(tab===k?" active":"")));
- work.append(tabs);
- if(tab==="commands")renderCommands(work,b);
- if(tab==="buttons")renderButtons(work,b);
- if(tab==="settings")renderSettings(work,b);
-}
-function renderCommands(root,b){
- const p=mkPanel("Команды");
- p.append(btn("＋ Создать команду",()=>modal("Новая команда",[
- {name:"cmd",label:"Имя без /",max:32,value:"help"},
- {name:"reply",label:"Ответ",multi:true,max:3000}
- ],async v=>{
-  const cmd=v.cmd.toLowerCase();if(!/^[a-z][a-z0-9_]{0,31}$/.test(cmd))throw Error("Неверное имя команды");
-  if(!v.reply)throw Error("Ответ пуст");
-  if(Object.keys(b.commands).length>=50&&!Object.hasOwn(b.commands,cmd))throw Error("Максимум 50 команд");
-  b.commands[cmd]=v.reply;
- }),"btn primary"));
- for(const [cmd,text] of Object.entries(b.commands)){
-  const row=e("div","item"),wrap=e("div","row between"),info=e("div","grow");
-  info.append(e("div","title","/"+cmd),e("div","preview",text));
-  const actions=e("div","row");
-  actions.append(btn("✏️",()=>modal("/"+cmd,[{name:"reply",label:"Ответ",multi:true,max:3000,value:text}],async v=>{
-   if(!v.reply)throw Error("Ответ пуст");b.commands[cmd]=v.reply;
-  }),"btn small"));
-  actions.append(btn("✕",async()=>{
-   if(!confirm("Удалить /"+cmd+"?"))return;delete b.commands[cmd];delete b.buttons[cmd];await save();render();
-  },"btn small danger"));
-  wrap.append(info,actions);row.append(wrap);p.append(row);
- }
- root.append(p);
-}
-function renderButtons(root,b){
- const p=mkPanel("Inline-кнопки"),cmds=Object.keys(b.commands);
- if(!cmds.length){p.append(e("p","muted","Сначала создай команду."));root.append(p);return}
- let cmd=window.selectedCommand;if(!cmds.includes(cmd))cmd=cmds[0];window.selectedCommand=cmd;
- const selector=e("select","btn");selector.style.width="100%";
- for(const name of cmds){const opt=e("option","", "/"+name);opt.value=name;selector.append(opt)}
- selector.value=cmd;selector.onchange=()=>{window.selectedCommand=selector.value;render()};p.append(selector);
- p.append(btn("＋ Добавить кнопку",()=>modal("Новая кнопка",[
-  {name:"title",label:"Надпись",max:45},{name:"reply",label:"Текст при нажатии",max:3000,multi:true}
- ],async v=>{
-  if(!v.title||!v.reply)throw Error("Заполни поля");
-  const a=b.buttons[cmd] ||= [];if(a.length>=16)throw Error("Максимум 16 кнопок");
-  a.push({title:v.title,reply:v.reply});
- }),"btn primary"));
- for(const [i,item] of (b.buttons[cmd]||[]).entries()){
-  const row=e("div","item"),wrap=e("div","row between"),info=e("div","grow");
-  info.append(e("div","title",item.title),e("div","preview",item.reply));
-  const actions=e("div","row");
-  actions.append(btn("✏️",()=>modal("Редактор кнопки",[
-    {name:"title",label:"Надпись",value:item.title,max:45},
-    {name:"reply",label:"Ответ",value:item.reply,max:3000,multi:true}
-  ],async v=>{if(!v.title||!v.reply)throw Error("Заполни поля");b.buttons[cmd][i]={title:v.title,reply:v.reply}}),"btn small"));
-  actions.append(btn("✕",async()=>{if(!confirm("Удалить кнопку?"))return;b.buttons[cmd].splice(i,1);await save();render()},"btn small danger"));
-  wrap.append(info,actions);row.append(wrap);p.append(row);
- }
- root.append(p);
-}
-function download(name,content,mime){
- const url=URL.createObjectURL(new Blob([content],{type:mime}));
- const a=e("a");a.href=url;a.download=name;a.click();setTimeout(()=>URL.revokeObjectURL(url),1000);
-}
-function importValidation(data){
- if(!data||typeof data!=="object"||data.format!=="BotStudio-v1"||
- !data.commands||typeof data.commands!=="object"||!data.buttons||typeof data.buttons!=="object")
- throw Error("Неверный JSON BotStudio");
- const commands=data.commands,buttons=data.buttons;
- if(Object.keys(commands).length>50)throw Error("Максимум 50 команд");
- for(const [k,v] of Object.entries(commands)){
-  if(!/^[a-z][a-z0-9_]{0,31}$/.test(k)||typeof v!=="string"||!v||v.length>3000)
-  throw Error("Некорректная команда");
- }
- for(const [name,items] of Object.entries(buttons)){
-  if(!Object.hasOwn(commands,name)||!Array.isArray(items)||items.length>16)throw Error("Некорректные кнопки");
-  for(const item of items)if(!item||typeof item.title!=="string"||!item.title||item.title.length>45||
-   typeof item.reply!=="string"||!item.reply||item.reply.length>3000)throw Error("Некорректная кнопка");
- }
- return {commands,buttons};
-}
-function renderSettings(root,b){
- const p=mkPanel("Проект и экспорт");
- p.append(e("p","muted","JSON без токенов. Экспорт подходит для переноса конфигурации команд и кнопок."));
- p.append(btn("↓ Скачать JSON",()=>download("botstudio-"+b.id+".json",
- JSON.stringify({format:"BotStudio-v1",commands:b.commands,buttons:b.buttons},null,2),"application/json")));
- const input=e("input");input.type="file";input.accept=".json,application/json";input.style.display="none";
- input.onchange=async()=>{try{
-  const file=input.files[0];if(!file||file.size>150000)throw Error("Файл отсутствует или >150 КБ");
-  const obj=importValidation(JSON.parse(await file.text()));
-  if(!confirm("Заменить команды и кнопки?"))return;
-  b.commands=obj.commands;b.buttons=obj.buttons;await save();render();
- }catch(ex){alert(ex.message)}finally{input.value=""}};
- p.append(btn("↑ Импорт JSON",()=>input.click()),input);
- const div=e("div","item");div.append(btn("🗑 Удалить проект",async()=>{
-  if(!confirm("Удалить проект "+b.name+"?"))return;
-  state.bots=state.bots.filter(x=>x.id!==b.id);selected=state.bots[0]?.id||"";
-  await save();render();
- },"btn danger"));p.append(div);root.append(p);
-}
-$("addBot").onclick=()=>modal("Создать проект бота",[
- {name:"name",label:"Название",value:"Мой бот",max:80},
- {name:"username",label:"Username (необязательно)",max:64}
-],async v=>{
- if(!v.name)throw Error("Название обязательно");
- const id=String(Date.now())+Math.random().toString(36).slice(2,7);
- state.bots.push({id,name:v.name,username:v.username,commands:{start:"Привет, {first_name}!"},buttons:{}});
- selected=id;
+$("editor").addEventListener("input",()=>{
+  try{flushEdits();scheduleSave()}catch(e){status("⚠️ "+e.message)}
 });
-$("refresh").textContent="↓ Все JSON";
-$("refresh").onclick=()=>download("botstudio-all.json",
- JSON.stringify({format:"BotStudio-projects-v1",bots:state.bots},null,2),"application/json");
-$("logout").textContent="🔒 Закрыть";
-$("logout").onclick=()=>{passphrase="";state={bots:[]};selected="";$("app").classList.add("hidden");$("login").classList.remove("hidden");$("pass").value="";};
-$("loginForm").onsubmit=async ev=>{
- ev.preventDefault();const pw=$("pass").value,stored=localStorage.getItem(KEY);
- if(pw.length<12){$("loginError").textContent="Пароль минимум 12 символов";$("loginError").classList.remove("hidden");return}
- try{
-  if(stored)state=await unseal(stored,pw);
-  else state={bots:[]};
-  passphrase=pw;
-  if(!stored)await save();
-  $("loginError").classList.add("hidden");$("login").classList.add("hidden");$("app").classList.remove("hidden");
-  $("pass").value="";selected=state.bots[0]?.id||"";render();
- }catch(err){$("loginError").textContent="Неверный пароль или повреждённые данные";$("loginError").classList.remove("hidden")}
+$("new-file").onclick=async()=>{
+  const name=prompt("Имя нового файла (например bot.py):","bot.py");
+  if(name===null)return;
+  try{await createFile(name,"# Новый Python-скрипт\n")}catch(e){alert(e.message)}
 };
-$("pass").placeholder=localStorage.getItem(KEY)?"Введите пароль":"Придумайте пароль (от 12 символов)";
-document.querySelector("#login h1").textContent=localStorage.getItem(KEY)?"🔐 Войти в BotStudio":"🔐 Создать пароль";
+$("rename").onclick=async()=>{
+  if(!active||running)return;
+  const old=active,newName=prompt("Новое имя файла:",old);
+  if(newName===null)return;
+  try{
+    const name=cleanName(newName);
+    if(name!==old&&Object.prototype.hasOwnProperty.call(project.files,name))throw Error("Имя уже занято");
+    flushEdits();
+    if(name!==old){project.files[name]=project.files[old];delete project.files[old];active=name;}
+    selectFile(active);await persist();
+  }catch(e){alert(e.message)}
+};
+$("delete").onclick=async()=>{
+  if(!active||running||!confirm("Удалить "+active+"?"))return;
+  delete project.files[active];
+  active=Object.keys(project.files)[0]||"";
+  if(active)selectFile(active);
+  else{$("editor").value="";$("active-filename").textContent="Нет файла";updateFiles();}
+  await persist();
+};
+$("upload-file").onclick=()=>$("file-picker").click();
+$("file-picker").onchange=async event=>{
+  try{
+    flushEdits();
+    const inputs=Array.from(event.target.files||[]);
+    const pending=Object.create(null);
+    for(const file of inputs){
+      const name=cleanName(file.name);
+      if(file.size>MAX_FILE)throw Error(name+": лимит 750 КБ");
+      if(Object.prototype.hasOwnProperty.call(project.files,name) &&
+        !confirm("Заменить файл "+name+"?"))continue;
+      const buf=await file.arrayBuffer();
+      const text=new TextDecoder("utf-8",{fatal:true}).decode(buf);
+      if(text.includes("\0"))throw Error("Бинарные файлы не поддерживаются");
+      pending[name]=text;
+    }
+    const merged={...project.files,...pending};
+    if(totalSize(merged)>MAX_TOTAL)throw Error("Превышен лимит проекта 1.9 МБ");
+    project.files=merged;
+    const first=Object.keys(pending)[0];
+    if(first)selectFile(first);
+    await persist();
+  }catch(e){alert(e.message)}
+  finally{event.target.value=""}
+};
+$("run").onclick=start;
+$("stop").onclick=()=>stop(true);
+$("clear").onclick=()=>$("console").replaceChildren();
+$("lock").onclick=async()=>{
+  if(running)stop(true);
+  try{flushEdits();clearTimeout(saveTimer);await persist()}catch(e){alert(e.message);return}
+  password="";$("workspace").classList.add("hidden");$("login").classList.remove("hidden");
+  $("password").value="";$("message").textContent="";project={files:{},entry:""};
+};
+$("export").onclick=async()=>{
+  try{
+    flushEdits();await persist();
+    const payload=localStorage.getItem(DB);
+    const blob=new Blob([payload],{type:"application/json"});
+    const url=URL.createObjectURL(blob);
+    const link=document.createElement("a");link.href=url;link.download="botstudio-workspace-encrypted.json";link.click();
+    setTimeout(()=>URL.revokeObjectURL(url),1500);
+    consoleLine("Скачан зашифрованный backup. Пароль нужен для восстановления.","ok");
+  }catch(e){alert(e.message)}
+};
+window.addEventListener("beforeunload",()=>{if(running)stop(false)});
+$("login-button").textContent=localStorage.getItem(DB)?"🔓 Открыть файлы":"🔐 Создать пароль и открыть";
