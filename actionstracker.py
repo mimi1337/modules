@@ -1,0 +1,466 @@
+# meta developer: @hardst1ly
+# requires: aiohttp
+"""GitHub Actions Tracker for Hikka: Saved Messages build alerts and error excerpts."""
+
+import asyncio
+import datetime
+import html
+import re
+
+import aiohttp
+from .. import loader, utils
+
+
+@loader.tds
+class HardActionsTrackerMod(loader.Module):
+    """Уведомления о GitHub Actions в Избранное с ошибками сборки и стикером."""
+
+    strings = {"name": "ActionsTracker"}
+    REPO_RE = re.compile(r"^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$")
+    MAX_REPOS = 12
+    MAX_SEEN = 100
+
+    def __init__(self):
+        self.config = loader.ModuleConfig(
+            loader.ConfigValue(
+                "github_token", "",
+                "GitHub PAT для приватных репозиториев/увеличения лимитов API. Не отправляй токен в чат.",
+            ),
+            loader.ConfigValue("interval_seconds", 90, "Частота проверки Actions, не менее 45 секунд"),
+            loader.ConfigValue("notify_cancelled", False, "Уведомлять об отменённых сборках"),
+        )
+        self._poll_task = None
+        self._poll_lock = asyncio.Lock()
+        self._session = None
+        self._stopping = False
+        self._errors = {}
+
+    def _repos(self):
+        value = self.get("repositories", {})
+        return value if isinstance(value, dict) else {}
+
+    def _save_repos(self, repositories):
+        self.set("repositories", repositories)
+
+    def _token(self):
+        return str(self.config["github_token"] or "").strip()
+
+    @staticmethod
+    def _esc(value):
+        return html.escape(str(value), quote=True)
+
+    @staticmethod
+    def _time(value):
+        if not value:
+            return "неизвестно"
+        try:
+            dt = datetime.datetime.fromisoformat(value.replace("Z", "+00:00"))
+            return dt.strftime("%d.%m.%Y %H:%M UTC")
+        except (ValueError, TypeError):
+            return str(value)[:40]
+
+    @staticmethod
+    def _repo_key(value):
+        name = value.strip()
+        name = name.removeprefix("https://github.com/") if hasattr(str, "removeprefix") else (
+            name[len("https://github.com/"):] if name.startswith("https://github.com/") else name
+        )
+        name = name.strip("/").removesuffix(".git") if hasattr(str, "removesuffix") else (
+            name.strip("/")[:-4] if name.strip("/").endswith(".git") else name.strip("/")
+        )
+        if not HardActionsTrackerMod.REPO_RE.fullmatch(name):
+            raise ValueError("Репозиторий должен быть вида owner/repo")
+        return name
+
+    async def client_ready(self):
+        self._stopping = False
+        self._session = aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=35))
+        self._poll_task = asyncio.create_task(self._monitor())
+
+    async def on_unload(self):
+        self._stopping = True
+        task = self._poll_task
+        self._poll_task = None
+        if task:
+            task.cancel()
+            await asyncio.gather(task, return_exceptions=True)
+        if self._session and not self._session.closed:
+            await self._session.close()
+        self._session = None
+
+    async def _request(self, endpoint, text=False, max_bytes=1100000):
+        """Requests only to the configured GitHub API; no arbitrary URL input."""
+        if self._session is None or self._session.closed:
+            self._session = aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=35))
+        headers = {
+            "Accept": "application/vnd.github+json",
+            "X-GitHub-Api-Version": "2022-11-28",
+            "User-Agent": "Hikka-ActionsTracker",
+        }
+        if self._token():
+            headers["Authorization"] = "Bearer " + self._token()
+        url = "https://api.github.com" + endpoint
+        async with self._session.get(url, headers=headers, allow_redirects=True) as resp:
+            if resp.status >= 400:
+                if resp.status == 403 and resp.headers.get("X-RateLimit-Remaining") == "0":
+                    raise RuntimeError("Лимит GitHub API исчерпан. Добавь github_token в .config ActionsTracker")
+                try:
+                    data = await resp.json(content_type=None)
+                    reason = data.get("message", "") if isinstance(data, dict) else ""
+                except Exception:
+                    reason = resp.reason
+                raise RuntimeError("GitHub HTTP {}: {}".format(resp.status, str(reason)[:160]))
+            if text:
+                data = await resp.content.read(max_bytes + 1)
+                if len(data) > max_bytes:
+                    raise ValueError("Лог больше лимита, открой ссылку на Actions")
+                return data.decode("utf-8", errors="replace")
+            return await resp.json(content_type=None)
+
+    def _run_endpoint(self, repository):
+        return "/repos/{}/actions/runs?per_page=25".format(repository)
+
+    async def _runs(self, repository):
+        data = await self._request(self._run_endpoint(repository))
+        if not isinstance(data, dict):
+            raise RuntimeError("Неверный ответ GitHub Actions")
+        return data.get("workflow_runs", []) or []
+
+    @staticmethod
+    def _run_key(run):
+        return "{}:{}".format(run.get("id"), run.get("run_attempt", 1))
+
+    @staticmethod
+    def _completed(run):
+        return run.get("status") == "completed" and bool(run.get("conclusion"))
+
+    @staticmethod
+    def _should_notify(run, notify_cancelled):
+        conclusion = run.get("conclusion")
+        if conclusion == "success":
+            return True
+        if conclusion in ("failure", "timed_out", "action_required", "startup_failure"):
+            return True
+        return bool(notify_cancelled and conclusion in ("cancelled", "skipped", "neutral"))
+
+    async def _failure_info(self, repository, run):
+        run_id = run.get("id")
+        try:
+            data = await self._request(
+                "/repos/{}/actions/runs/{}/jobs?per_page=100".format(repository, run_id)
+            )
+        except Exception as exc:
+            return "Не удалось получить шаги: {}".format(str(exc)[:180]), ""
+        jobs = data.get("jobs", []) if isinstance(data, dict) else []
+        failed = next(
+            (j for j in jobs if j.get("conclusion") in ("failure", "timed_out", "startup_failure")),
+            None
+        )
+        if not failed:
+            return "GitHub не указал упавший job (см. Actions).", ""
+        steps = failed.get("steps", []) or []
+        step = next(
+            (s for s in steps if s.get("conclusion") in ("failure", "timed_out")), None
+        )
+        job_name = failed.get("name") or "unnamed job"
+        name = step.get("name") if step else "шаг неизвестен"
+        summary = "Job: {}\nШаг: {}".format(job_name, name)
+        excerpt = ""
+        try:
+            log = await self._request(
+                "/repos/{}/actions/jobs/{}/logs".format(repository, failed["id"]), text=True
+            )
+            excerpt = self._extract_error(log)
+        except Exception:
+            pass
+        return summary, excerpt
+
+    def _extract_error(self, log):
+        """Extract a tiny useful tail, avoiding whole logs and obvious credentials."""
+        ansi = re.compile(r"\x1b\[[0-9;]*[A-Za-z]")
+        candidates = []
+        pattern = re.compile(
+            r"(?:\berror\b|\bfatal\b|\bfailed\b|traceback|exception|"
+            r"cannot find|not found|no such file|exit code|build failure|"
+            r"compilation failure|npm ERR|error CS\d+)", re.I
+        )
+        for raw in log.splitlines()[-1000:]:
+            line = ansi.sub("", raw).strip()
+            if not line or not pattern.search(line):
+                continue
+            line = re.sub(
+                r"(?i)\b(token|password|secret|api[_-]?key|authorization)\s*[:=]\s*\S+",
+                r"\1=[REDACTED]", line
+            )
+            if self._token():
+                line = line.replace(self._token(), "[REDACTED]")
+            if re.search(r"(?i)(bearer\s+[A-Za-z0-9._-]+)", line):
+                line = re.sub(r"(?i)bearer\s+[A-Za-z0-9._-]+", "Bearer [REDACTED]", line)
+            candidates.append(line[-250:])
+        unique = []
+        for x in candidates[-12:]:
+            if x not in unique:
+                unique.append(x)
+        return "\n".join(unique[-4:])[:850]
+
+    async def _send_sticker(self):
+        saved_id = self.get("success_sticker_message", None)
+        if not saved_id:
+            return
+        try:
+            message = await self._client.get_messages("me", ids=int(saved_id))
+            if message and getattr(message, "sticker", None):
+                await self._client.send_file("me", message.media)
+        except Exception:
+            # Notification already delivered; sticker is optional.
+            pass
+
+    async def _notify(self, repository, run):
+        conclusion = run.get("conclusion") or "unknown"
+        good = conclusion == "success"
+        icon = "✅" if good else "❌"
+        heading = "УСПЕХ — СБОРКА ГОТОВА!" if good else "СБОРКА РАЗВАЛИЛАСЬ!"
+        workflow = self._esc(run.get("name") or "Actions")
+        branch = self._esc(run.get("head_branch") or "?")
+        sha = self._esc((run.get("head_sha") or "")[:8])
+        url = self._esc(run.get("html_url") or "")
+        message = (
+            "{} <b>{}</b>\n\n"
+            "📦 Репозиторий: <code>{}</code>\n"
+            "⚙️ Workflow: <b>{}</b>\n"
+            "🌿 Ветка: <code>{}</code>\n"
+            "🔖 Commit: <code>{}</code>\n"
+            "🔁 Попытка: {}\n"
+            "🕒 {}\n"
+        ).format(
+            icon, heading, self._esc(repository), workflow, branch, sha,
+            run.get("run_attempt", 1), self._time(run.get("updated_at")),
+        )
+        if not good:
+            message += "\n📌 Статус: <b>{}</b>\n".format(self._esc(conclusion))
+            if conclusion == "failure":
+                summary, excerpt = await self._failure_info(repository, run)
+                message += "\n<b>Причина:</b>\n<code>{}</code>\n".format(
+                    self._esc(summary[:450])
+                )
+                if excerpt:
+                    message += "\n<b>Фрагмент лога:</b>\n<pre>{}</pre>\n".format(
+                        self._esc(excerpt)
+                    )
+                else:
+                    message += "Подробный текст ошибки не получен — проверь Actions.\n"
+            else:
+                message += "Подробности — в GitHub Actions.\n"
+        if url.startswith("https://github.com/"):
+            message += '\n🔗 <a href="{}">Открыть сборку</a>'.format(url)
+        await self._client.send_message("me", message, parse_mode="html",
+                                        link_preview=False)
+        if good:
+            await self._send_sticker()
+
+    async def _check_repo(self, repository, initial=False):
+        runs = await self._runs(repository)
+        repositories = self._repos()
+        if repository not in repositories:
+            return
+        current = repositories[repository]
+        known = set(current.get("seen", []))
+        # At add: ignore old completed runs but track running ones for future completion.
+        if initial or not current.get("bootstrapped", False):
+            known.update(self._run_key(r) for r in runs if self._completed(r))
+            current["seen"] = list(known)[-self.MAX_SEEN:]
+            current["bootstrapped"] = True
+            current["last_check"] = self._time(datetime.datetime.now(
+                datetime.timezone.utc).isoformat())
+            self._save_repos(repositories)
+            return 0
+        done = [r for r in runs if self._completed(r)]
+        unseen = [r for r in done if self._run_key(r) not in known]
+        count = 0
+        # Deliver oldest first. Mark after successful notification to retry failed sends.
+        for run in reversed(unseen):
+            if repository not in self._repos():
+                break
+            key = self._run_key(run)
+            if self._should_notify(run, self.config["notify_cancelled"]):
+                await self._notify(repository, run)
+                count += 1
+            known.add(key)
+            current["seen"] = list(known)[-self.MAX_SEEN:]
+            current["last_check"] = self._time(datetime.datetime.now(
+                datetime.timezone.utc).isoformat())
+            self._save_repos(repositories)
+        if not unseen:
+            current["last_check"] = self._time(datetime.datetime.now(
+                datetime.timezone.utc).isoformat())
+            self._save_repos(repositories)
+        return count
+
+    async def _check_all(self):
+        async with self._poll_lock:
+            for name in list(self._repos()):
+                try:
+                    await self._check_repo(name)
+                    self._errors.pop(name, None)
+                except asyncio.CancelledError:
+                    raise
+                except Exception as exc:
+                    self._errors[name] = str(exc)[:250]
+
+    async def _monitor(self):
+        while not self._stopping:
+            try:
+                await self._check_all()
+                delay = max(45, min(int(self.config["interval_seconds"]), 3600))
+                await asyncio.sleep(delay)
+            except asyncio.CancelledError:
+                raise
+            except Exception:
+                await asyncio.sleep(60)
+
+    @loader.owner
+    async def gactcmd(self, message):
+        """add/remove/list/check/status/sticker/test — управление GitHub Actions Tracker."""
+        raw = utils.get_args_raw(message).strip()
+        args = raw.split()
+        cmd = args[0].lower() if args else "list"
+        try:
+            if cmd in ("help", "?"):
+                await utils.answer(
+                    message,
+                    "📡 <b>ActionsTracker</b>\n\n"
+                    "<code>.gact add owner/repo</code> — следить за сборками\n"
+                    "<code>.gact remove owner/repo</code> — перестать следить\n"
+                    "<code>.gact list</code> — репозитории\n"
+                    "<code>.gact status</code> — состояние и ошибки\n"
+                    "<code>.gact check</code> — проверить сейчас\n"
+                    "<code>.gact sticker</code> — ответом на стикер выбрать победный стикер\n"
+                    "<code>.gact sticker off</code> — без стикера\n"
+                    "<code>.gact test success</code> — тестовое уведомление и стикер\n"
+                    "<code>.gact test failure</code> — тестовая ошибка\n\n"
+                    "⚙️ Токен (если нужен): <code>.config ActionsTracker</code>.\n"
+                    "Уведомления приходят в Избранное при завершении новых сборок."
+                )
+                return
+            if cmd == "add":
+                if len(args) != 2:
+                    raise ValueError("Пример: .gact add mimi1337/freshGram-new")
+                name = self._repo_key(args[1])
+                async with self._poll_lock:
+                    repos = self._repos()
+                    if name in repos:
+                        raise ValueError("Этот репозиторий уже отслеживается.")
+                    if len(repos) >= self.MAX_REPOS:
+                        raise ValueError("Лимит: 12 репозиториев.")
+                    repos[name] = {"seen": [], "bootstrapped": False}
+                    # First API read must succeed before persist (checks access).
+                    await self._runs(name)
+                    self._save_repos(repos)
+                    await self._check_repo(name, initial=True)
+                await utils.answer(
+                    message, "✅ Слежение за <code>{}</code> включено.\n"
+                    "Старые завершённые сборки пропущены. Новые уведомления будут "
+                    "приходить в Избранное.".format(self._esc(name))
+                )
+                return
+            if cmd in ("remove", "del"):
+                if len(args) != 2:
+                    raise ValueError("Пример: .gact remove owner/repo")
+                name = self._repo_key(args[1])
+                repos = self._repos()
+                if name not in repos:
+                    raise ValueError("Репозиторий не отслеживается.")
+                del repos[name]
+                self._save_repos(repos)
+                self._errors.pop(name, None)
+                await utils.answer(message, "🗑️ Слежение выключено: <code>{}</code>".format(
+                    self._esc(name)))
+                return
+            if cmd in ("list", "status"):
+                repos = self._repos()
+                lines = ["📡 <b>GitHub Actions Tracker</b>", ""]
+                if not repos:
+                    lines.append("Пока пусто. Добавь: <code>.gact add owner/repo</code>")
+                for repo, state in repos.items():
+                    lines.append(
+                        "📦 <code>{}</code>\n🕒 {}\n{}".format(
+                            self._esc(repo),
+                            self._esc(state.get("last_check", "ещё не проверялся")),
+                            "⚠️ " + self._esc(self._errors[repo]) if repo in self._errors else "✅ Мониторинг работает"
+                        )
+                    )
+                if cmd == "status":
+                    lines += [
+                        "",
+                        "⏱ Интервал: {} сек.".format(
+                            max(45, int(self.config["interval_seconds"]))
+                        ),
+                        "🎉 Стикер: {}".format(
+                            "настроен" if self.get("success_sticker_message", None) else "не задан"
+                        ),
+                        "🔐 GitHub токен: {}".format(
+                            "настроен" if self._token() else "не задан (публичные репозитории)"
+                        ),
+                    ]
+                await utils.answer(message, "\n".join(lines)[:4000])
+                return
+            if cmd == "check":
+                await utils.answer(message, "🔄 Проверяю GitHub Actions...")
+                await self._check_all()
+                errors = self._errors
+                if errors:
+                    await utils.answer(
+                        message,
+                        "⚠️ Проверка закончилась с ошибками:\n" +
+                        "\n".join("<code>{}</code>: {}".format(
+                            self._esc(k), self._esc(v)) for k, v in errors.items())[:2500]
+                    )
+                else:
+                    await utils.answer(message, "✅ Проверено. Новые завершённые сборки "
+                                               "отправлены в Избранное (если были).")
+                return
+            if cmd == "sticker":
+                if len(args) == 2 and args[1] == "off":
+                    self.set("success_sticker_message", None)
+                    await utils.answer(message, "✅ Стикер отключён.")
+                    return
+                if len(args) != 1:
+                    raise ValueError("Ответь командой .gact sticker на стикер.")
+                reply = await message.get_reply_message()
+                if not reply or not getattr(reply, "sticker", None):
+                    raise ValueError("Ответь на стикер командой .gact sticker")
+                me = (await self._client.get_me()).id
+                if getattr(reply, "chat_id", None) == me:
+                    saved = reply
+                else:
+                    saved = await self._client.forward_messages("me", reply)
+                    if isinstance(saved, list):
+                        saved = saved[0]
+                self.set("success_sticker_message", saved.id)
+                await utils.answer(message, "🎉 Стикер настроен! Буду отправлять после успеха.")
+                return
+            if cmd == "test":
+                if len(args) != 2 or args[1] not in ("success", "failure"):
+                    raise ValueError("Пример: .gact test success")
+                example = {
+                    "id": 123,
+                    "run_attempt": 1,
+                    "name": "Test workflow",
+                    "head_branch": "main",
+                    "head_sha": "0123456789abcdef",
+                    "status": "completed",
+                    "conclusion": "success" if args[1] == "success" else "cancelled",
+                    "updated_at": datetime.datetime.now(
+                        datetime.timezone.utc).isoformat(),
+                    "html_url": "",
+                }
+                await self._notify("DEMO/ActionsTracker", example)
+                await utils.answer(message, "✅ Тест отправлен в Избранное.")
+                return
+            raise ValueError("Неизвестная команда. Справка: .gact help")
+        except (ValueError, RuntimeError, aiohttp.ClientError, asyncio.TimeoutError) as exc:
+            await utils.answer(message, "❌ " + self._esc(str(exc)[:400]))
+        except Exception as exc:
+            await utils.answer(message, "❌ Ошибка ActionsTracker: {}: {}".format(
+                self._esc(type(exc).__name__), self._esc(str(exc)[:240])
+            ))
