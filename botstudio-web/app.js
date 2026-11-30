@@ -287,6 +287,7 @@ function renderSettings(root, bot) {
 }
 $("backend").value = backend;
 $("loginForm").onsubmit = async ev => {
+  ev.preventDefault();
   try {
     backend = normalizeApi($("backend").value);
   } catch(e) {
@@ -294,7 +295,6 @@ $("loginForm").onsubmit = async ev => {
     return;
   }
 
-  ev.preventDefault();
   try {
     const result = await api("/login", "POST", {password: $("pass").value});
     sessionToken = result.session;
