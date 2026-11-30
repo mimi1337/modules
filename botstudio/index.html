@@ -75,17 +75,21 @@ function box(title){const p=el("section","panel");p.append(el("h2","",title));re
 function showEditor(title,fields,onSubmit){
 const dialog=$("editor"),area=$("editFields");$("editTitle").textContent=title;area.replaceChildren();
 const inputs={};
-for(const f of fields){const lab=el("label","",f.label);const inp=el(f.multiline?"textarea":"input");inp.value=f.value||"";inp.maxLength=f.max||3000;inp.placeholder=f.placeholder||"";area.append(lab,inp);inputs[f.key]=inp;}
+for(const f of fields){const lab=el("label","",f.label);const inp=el(f.multiline?"textarea":"input");inp.value=f.value||"";if(f.secret)inp.type="password";inp.maxLength=f.max||3000;inp.placeholder=f.placeholder||"";area.append(lab,inp);inputs[f.key]=inp;}
 const submit=()=>{const v={};for(const k of Object.keys(inputs))v[k]=inputs[k].value.trim();const err=onSubmit(v);if(err){tg?.showAlert?.(err)||alert(err);return;}dialog.close();render()};
 $("ok").onclick=submit;$("cancel").onclick=()=>dialog.close();dialog.showModal();
 }
 function render(){
 const ov=$("overview");ov.replaceChildren();
 const p=box("Панель управления");
+p.append(button("＋ Подключить нового бота",()=>showEditor("Добавить бота",[
+{key:"token",label:"Токен от @BotFather",placeholder:"123456789:AA...",max:180,secret:true}
+],v=>{if(!/^\\d{5,20}:[A-Za-z0-9_-]{20,}$/.test(v.token))return"Неверный формат токена";queue({type:"bot_add",token:v.token});}),"btn primary"));
 const select=el("select","botpicker");for(const b of data.bots){const opt=el("option","", "@"+b.username+" · "+b.id);opt.value=b.id;select.append(opt)}
 if(data.bots.length){select.value=active;select.onchange=()=>{active=select.value;tab="commands";render()};p.append(select)}
 else{p.append(el("p","small","Ботов пока нет. Добавь через .bsadd TOKEN в «Избранном»."))}
 const b=current();
+if(b && b.loaded === false){p.append(el("p","small","Чтобы редактировать этого бота, отправь /panel "+b.id+" боту, через которого открыта панель. Здесь можно поменять только статус."));}
 if(b){const state=el("div","heading"),left=el("div","status");
 const dot=el("span","dot"+(b.enabled?" on":""));left.append(dot,el("span","",b.enabled?"Запущен":"Остановлен"));state.append(left,
 button(b.enabled?"⏹ Остановить":"▶ Запустить",()=>{b.enabled=!b.enabled;queue({type:"toggle",id:b.id,enabled:b.enabled})},b.enabled?"btn tiny danger":"btn tiny primary"));
@@ -100,8 +104,10 @@ for(const [key,title] of [["commands","⚡ Команды"],["buttons","🔘 К�
 }
 const root=$("content");root.replaceChildren();
 if(!b){root.append(el("div","empty","Добавь бота через Hikka, затем открой /panel"));return;}
+if(b.loaded===false && tab!=="info"){root.append(el("div","notice","Настройки этого бота не загружены. Отправь /panel "+b.id+" для редактирования команд и кнопок."));}else{
 if(tab==="commands")renderCommands(root,b);
 if(tab==="buttons")renderButtons(root,b);
+}
 if(tab==="info")renderInfo(root,b);
 $("save").textContent="💾 Сохранить"+(ops.length?" ("+ops.length+")":"");
 $("save").disabled=!ops.length||!tg;
@@ -143,6 +149,13 @@ function renderInfo(root,b){const p=box("Настройки и подключе�
 p.append(el("p","small","Токены здесь никогда не отображаются. Создать нового бота: .bsadd TOKEN в Избранном."));
 p.append(el("p","small","После сохранения Mini App закроется. Для обновления интерфейса снова отправь /panel тому же боту."));
 p.append(el("p","small","Если панель неполная, открой /panel "+b.id+"."));
+p.append(button("🗑 Удалить бота",()=>{
+  if(!confirm("Удалить @"+b.username+" из BotStudio? Это не удалит бота в BotFather."))return;
+  if(!confirm("Подтверждаешь удаление @"+b.username+"?"))return;
+  data.bots=data.bots.filter(x=>x.id!==b.id);
+  active=data.bots[0]?.id||"";
+  queue({type:"bot_del",id:b.id});
+},"btn danger"));
 root.append(p)}
 $("save").onclick=()=>{if(!tg||!ops.length)return;
 const body=JSON.stringify({v:1,ops});
