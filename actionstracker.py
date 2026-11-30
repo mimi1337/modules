@@ -6,6 +6,7 @@ import asyncio
 import datetime
 import html
 import re
+from urllib.parse import urlparse
 
 import aiohttp
 from .. import loader, utils
@@ -61,14 +62,24 @@ class HardActionsTrackerMod(loader.Module):
 
     @staticmethod
     def _repo_key(value):
-        name = value.strip()
-        if name.startswith("https://github.com/"):
-            name = name[len("https://github.com/"):]
-        name = name.strip("/")
+        """Accept owner/repo or a GitHub repository / Actions / workflow / run URL."""
+        value = value.strip()
+        if value.startswith(("https://", "http://")):
+            parsed = urlparse(value)
+            if parsed.scheme != "https" or parsed.hostname not in ("github.com", "www.github.com"):
+                raise ValueError("Нужна ссылка https://github.com/owner/repo")
+            if parsed.username or parsed.password or parsed.port:
+                raise ValueError("Некорректная GitHub-ссылка.")
+            parts = parsed.path.strip("/").split("/")
+            if len(parts) < 2:
+                raise ValueError("Ссылка должна вести на репозиторий или GitHub Actions.")
+            name = "/".join(parts[:2])
+        else:
+            name = value.strip("/")
         if name.endswith(".git"):
             name = name[:-4]
         if not HardActionsTrackerMod.REPO_RE.fullmatch(name):
-            raise ValueError("Репозиторий должен быть вида owner/repo")
+            raise ValueError("Нужна ссылка https://github.com/owner/repo")
         return name
 
     async def client_ready(self):
@@ -323,12 +334,15 @@ class HardActionsTrackerMod(loader.Module):
         raw = utils.get_args_raw(message).strip()
         args = raw.split()
         cmd = args[0].lower() if args else "list"
+        if cmd.startswith("https://github.com/") or cmd.startswith("https://www.github.com/"):
+            args.insert(0, "add")
+            cmd = "add"
         try:
             if cmd in ("help", "?"):
                 await utils.answer(
                     message,
                     "📡 <b>ActionsTracker</b>\n\n"
-                    "<code>.gact add owner/repo</code> — следить за сборками\n"
+                    "<code>.gact add https://github.com/owner/repo</code> — следить за сборками\n"
                     "<code>.gact remove owner/repo</code> — перестать следить\n"
                     "<code>.gact list</code> — репозитории\n"
                     "<code>.gact status</code> — состояние и ошибки\n"
@@ -343,7 +357,7 @@ class HardActionsTrackerMod(loader.Module):
                 return
             if cmd == "add":
                 if len(args) != 2:
-                    raise ValueError("Пример: .gact add mimi1337/freshGram-new")
+                    raise ValueError("Пример: .gact add https://github.com/mimi1337/freshGram-new")
                 name = self._repo_key(args[1])
                 async with self._poll_lock:
                     repos = self._repos()
@@ -364,7 +378,7 @@ class HardActionsTrackerMod(loader.Module):
                 return
             if cmd in ("remove", "del"):
                 if len(args) != 2:
-                    raise ValueError("Пример: .gact remove owner/repo")
+                    raise ValueError("Пример: .gact remove https://github.com/owner/repo")
                 name = self._repo_key(args[1])
                 repos = self._repos()
                 if name not in repos:
@@ -379,7 +393,7 @@ class HardActionsTrackerMod(loader.Module):
                 repos = self._repos()
                 lines = ["📡 <b>GitHub Actions Tracker</b>", ""]
                 if not repos:
-                    lines.append("Пока пусто. Добавь: <code>.gact add owner/repo</code>")
+                    lines.append("Пока пусто. Добавь: <code>.gact add https://github.com/owner/repo</code>")
                 for repo, state in repos.items():
                     lines.append(
                         "📦 <code>{}</code>\n🕒 {}\n{}".format(
