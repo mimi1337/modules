@@ -2,6 +2,7 @@
 # requires: aiohttp
 """BotStudio — создание и управление Telegram-ботами из Hikka."""
 import asyncio
+import base64
 import html
 import json
 import logging
@@ -21,6 +22,7 @@ class BotStudioMod(loader.Module):
     """No-code конструктор Telegram-ботов с кнопками."""
 
     strings = {"name": "BotStudio"}
+    MINIAPP_URL = "https://mimi1337.github.io/modules/botstudio/"
 
     def __init__(self):
         self.tasks = {}
@@ -40,6 +42,7 @@ class BotStudioMod(loader.Module):
         return html.escape(str(value))
 
     async def client_ready(self):
+        self.owner_id = (await self._client.get_me()).id
         self.active = True
         for ident, bot in self.bots().items():
             if bot.get("enabled"):
@@ -123,10 +126,22 @@ class BotStudioMod(loader.Module):
             return
         msg = event.get("message")
         if msg:
+            sender = msg.get("from") or {}
+            chat = msg.get("chat") or {}
+            if "web_app_data" in msg:
+                if sender.get("id") == self.owner_id and chat.get("type") == "private":
+                    await self.ui_update(ident, msg["web_app_data"].get("data", ""))
+                return
             content = msg.get("text", "")
             if not content.startswith("/"):
                 return
             name = content.split()[0][1:].split("@")[0].lower()
+            if name == "panel":
+                if sender.get("id") == self.owner_id and chat.get("type") == "private":
+                    selection = content.split(maxsplit=1)
+                    chosen = selection[1].strip() if len(selection) > 1 else ident
+                    await self.send_panel(ident, chosen, chat["id"])
+                return
             response = bot.get("commands", {}).get(name)
             if response is None:
                 return
@@ -259,6 +274,7 @@ class BotStudioMod(loader.Module):
             "<code>.bsstatus ID</code> — состояние\n"
             "<code>.bsdelete ID CONFIRM</code> — удалить конфигурацию\n"
             "Подстановки: {first_name}, {username}, {user}, {id}.\n"
+            "Mini App: напиши /panel своему запущенному боту в ЛС.\n"
             "Для работы боту нельзя иметь вебхук или другой процесс getUpdates."
         )
 
@@ -517,3 +533,120 @@ class BotStudioMod(loader.Module):
             await utils.answer(message, "✅ Импортировано {} команд".format(len(commands)))
         except Exception as exc:
             await utils.answer(message, "❌ Импорт не удался: " + self.esc(str(exc)[:180]))
+
+    def miniapp_snapshot(self, chosen):
+        bots = self.bots()
+        if chosen not in bots:
+            raise ValueError("Такого бота нет. Используй /panel ID из .bslist")
+        results = []
+        for ident, bot in bots.items():
+            entry = {"id": ident, "username": bot["username"], "enabled": bool(bot["enabled"]),
+                     "commands": {}, "buttons": {}, "loaded": ident == chosen}
+            if ident == chosen:
+                entry["commands"] = bot.get("commands", {})
+                entry["buttons"] = bot.get("buttons", {})
+            results.append(entry)
+        result = {"bots": results, "selected": chosen, "truncated": False}
+        def encoded(obj):
+            raw = json.dumps(obj, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+            return base64.urlsafe_b64encode(raw).decode("ascii").rstrip("=")
+        data = encoded(result)
+        # Telegram keyboard URL length is limited on some clients.
+        if len(data) > 1700:
+            entry = next(x for x in results if x["id"] == chosen)
+            saved_commands = botcopy = dict(entry["commands"])
+            saved_buttons = dict(entry["buttons"])
+            entry["commands"], entry["buttons"] = {}, {}
+            result["truncated"] = True
+            for name, reply in saved_commands.items():
+                entry["commands"][name] = reply
+                entry["buttons"][name] = saved_buttons.get(name, [])
+                if len(encoded(result)) > 1700:
+                    entry["commands"].pop(name, None)
+                    entry["buttons"].pop(name, None)
+                    break
+            data = encoded(result)
+        if len(data) > 1900:
+            raise ValueError("Слишком много данных для Mini App. Сократи команды через Hikka.")
+        return self.MINIAPP_URL + "#state=" + data
+
+    async def send_panel(self, from_ident, chosen, chat_id):
+        try:
+            url = self.miniapp_snapshot(chosen)
+            await self.api(from_ident, "sendMessage", {
+                "chat_id": chat_id,
+                "text": "🛠 BotStudio — панель управления\nНажми кнопку ниже, чтобы открыть Mini App.\nПосле сохранения панель закроется. Открой её снова для свежих данных.",
+                "reply_markup": {
+                    "keyboard": [[{"text": "🛠 Открыть BotStudio", "web_app": {"url": url}}]],
+                    "resize_keyboard": True,
+                    "is_persistent": True
+                }
+            })
+        except Exception as exc:
+            await self.send(from_ident, chat_id, "❌ Mini App: " + str(exc)[:160])
+
+    async def ui_update(self, from_ident, data):
+        if len(data.encode("utf-8")) > 4096:
+            return
+        try:
+            payload = json.loads(data)
+            ops = payload.get("ops")
+            if (payload.get("v") != 1 or not isinstance(ops, list)
+                or not (1 <= len(ops) <= 30)):
+                raise ValueError("Некорректный пакет изменений")
+            bots = json.loads(json.dumps(self.bots()))
+            original_enabled = {ident: b["enabled"] for ident, b in bots.items()}
+            for op in ops:
+                if not isinstance(op, dict) or op.get("id") not in bots:
+                    raise ValueError("Неизвестный бот")
+                ident = op["id"]
+                bot = bots[ident]
+                kind = op.get("type")
+                if kind == "toggle":
+                    if type(op.get("enabled")) is not bool:
+                        raise ValueError("Некорректный статус")
+                    bot["enabled"] = op["enabled"]
+                elif kind == "command_put":
+                    name, content = op.get("name"), op.get("text")
+                    if (not isinstance(name, str) or not CMD.fullmatch(name)
+                        or not isinstance(content, str) or not 0 < len(content) <= 3000):
+                        raise ValueError("Некорректная команда")
+                    commands = bot.setdefault("commands", {})
+                    if name not in commands and len(commands) >= 50:
+                        raise ValueError("Лимит 50 команд")
+                    commands[name] = content
+                elif kind == "command_del":
+                    name = op.get("name")
+                    if not isinstance(name, str):
+                        raise ValueError("Некорректное имя команды")
+                    bot.setdefault("commands", {}).pop(name, None)
+                    bot.setdefault("buttons", {}).pop(name, None)
+                elif kind == "button_add":
+                    name, title, reply = op.get("name"), op.get("title"), op.get("reply")
+                    if (name not in bot.get("commands", {}) or
+                        not isinstance(title, str) or not 0 < len(title) <= 45 or
+                        not isinstance(reply, str) or not 0 < len(reply) <= 3000):
+                        raise ValueError("Некорректная кнопка")
+                    items = bot.setdefault("buttons", {}).setdefault(name, [])
+                    if len(items) >= 16:
+                        raise ValueError("Максимум 16 кнопок")
+                    items.append({"title": title, "reply": reply})
+                elif kind == "button_del":
+                    name, index = op.get("name"), op.get("index")
+                    items = bot.setdefault("buttons", {}).get(name, [])
+                    if type(index) is not int or index < 0 or index >= len(items):
+                        raise ValueError("Кнопка уже удалена или её номер изменился")
+                    items.pop(index)
+                else:
+                    raise ValueError("Неизвестное действие")
+            self.save(bots)
+            for ident, bot in bots.items():
+                if bot["enabled"] and not original_enabled.get(ident):
+                    self.start(ident)
+                if not bot["enabled"] and original_enabled.get(ident) and ident != from_ident:
+                    await self.stop(ident)
+            await self.send(from_ident, self.owner_id,
+                            "✅ BotStudio: сохранено изменений — {}.\n"
+                            "Открой /panel ещё раз, чтобы обновить данные.".format(len(ops)))
+        except Exception as exc:
+            await self.send(from_ident, self.owner_id, "❌ BotStudio: " + str(exc)[:240])
