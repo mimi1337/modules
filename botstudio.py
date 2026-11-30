@@ -554,7 +554,7 @@ class BotStudioMod(loader.Module):
         # Telegram keyboard URL length is limited on some clients.
         if len(data) > 1700:
             entry = next(x for x in results if x["id"] == chosen)
-            saved_commands = botcopy = dict(entry["commands"])
+            saved_commands = dict(entry["commands"])
             saved_buttons = dict(entry["buttons"])
             entry["commands"], entry["buttons"] = {}, {}
             result["truncated"] = True
@@ -597,11 +597,41 @@ class BotStudioMod(loader.Module):
             bots = json.loads(json.dumps(self.bots()))
             original_enabled = {ident: b["enabled"] for ident, b in bots.items()}
             for op in ops:
-                if not isinstance(op, dict) or op.get("id") not in bots:
+                if not isinstance(op, dict):
+                    raise ValueError("Некорректное действие")
+                kind = op.get("type")
+                if kind == "bot_add":
+                    token = op.get("token", "")
+                    if not isinstance(token, str) or not TOKEN.fullmatch(token):
+                        raise ValueError("Некорректный токен BotFather")
+                    if len(bots) >= 5:
+                        raise ValueError("Максимум 5 ботов")
+                    async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=15)) as session:
+                        async with session.post("https://api.telegram.org/bot" + token + "/getMe") as response:
+                            data = await response.json(content_type=None)
+                    if not data.get("ok"):
+                        raise ValueError("Telegram не принял токен BotFather")
+                    ident = str(data["result"]["id"])
+                    if ident in bots:
+                        raise ValueError("Этот бот уже добавлен")
+                    bots[ident] = {
+                        "token": token, "username": data["result"].get("username", "unknown"),
+                        "enabled": False,
+                        "commands": {"start": "Привет, {first_name}!"},
+                        "buttons": {}
+                    }
+                    continue
+                if op.get("id") not in bots:
                     raise ValueError("Неизвестный бот")
                 ident = op["id"]
                 bot = bots[ident]
-                kind = op.get("type")
+                if kind == "bot_del":
+                    if ident == from_ident:
+                        raise ValueError("Нельзя удалить бота, через которого открыта эта панель")
+                    bot["enabled"] = False
+                    # stop is performed below after committing the updated configuration
+                    bots.pop(ident)
+                    continue
                 if kind == "toggle":
                     if type(op.get("enabled")) is not bool:
                         raise ValueError("Некорректный статус")
@@ -640,6 +670,9 @@ class BotStudioMod(loader.Module):
                 else:
                     raise ValueError("Неизвестное действие")
             self.save(bots)
+            for ident in original_enabled:
+                if ident not in bots and ident != from_ident:
+                    await self.stop(ident)
             for ident, bot in bots.items():
                 if bot["enabled"] and not original_enabled.get(ident):
                     self.start(ident)
