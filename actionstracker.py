@@ -67,13 +67,13 @@ class HardActionsTrackerMod(loader.Module):
         value = str(value or "").strip()
         # Accept even fenced code blocks, Markdown links, line breaks and BOM.
         match = re.search(
-            r"(?:https?://)?(?:www\\.)?github\\.com/([A-Za-z0-9_.-]+)/([A-Za-z0-9_.-]+)",
+            r"(?:https?://)?(?:www\.)?github\.com/([A-Za-z0-9_.-]+)/([A-Za-z0-9_.-]+)",
             value, flags=re.I
         )
         if match:
             value = match.group(1) + "/" + match.group(2)
         else:
-            value = value.strip(" \\t\\n\\r\\x60<>[]()")
+            value = value.strip(" \t\n\r\x60<>[]()")
         if value.endswith(".git"):
             value = value[:-4]
         if not HardActionsTrackerMod.REPO_RE.fullmatch(value):
@@ -333,7 +333,7 @@ class HardActionsTrackerMod(loader.Module):
         """add/remove/list/check/status/sticker/test — управление GitHub Actions Tracker."""
         # Read raw Telegram text, not get_args_raw: Hikka may return only one line.
         full = (getattr(message, "raw_text", None) or getattr(message, "message", "") or "")
-        raw = re.sub(r"^\\s*[./!]gact(?:@\\w+)?\\b", "", full, count=1, flags=re.I).strip()
+        raw = re.sub(r"^\s*[./!]gact(?:@\w+)?\b", "", full, count=1, flags=re.I).strip()
         if raw == full.strip():
             raw = utils.get_args_raw(message).strip()
         args = raw.split()
@@ -342,7 +342,7 @@ class HardActionsTrackerMod(loader.Module):
                  "sticker", "test", "help", "?", "version")
         # A pasted GitHub URL is an 'add' command, whether on one line or many.
         if cmd not in known:
-            if re.search(r"github\\.com/", raw, flags=re.I):
+            if re.search(r"github\.com/", raw, flags=re.I):
                 args = ["add", raw]
                 cmd = "add"
         elif cmd == "add" and len(args) >= 2:
@@ -350,7 +350,7 @@ class HardActionsTrackerMod(loader.Module):
         if cmd == "list" and not args:
             reply = await message.get_reply_message()
             reply_text = getattr(reply, "raw_text", "") or "" if reply else ""
-            if re.search(r"github\\.com/", reply_text, flags=re.I):
+            if re.search(r"github\.com/", reply_text, flags=re.I):
                 args = ["add", reply_text]
                 cmd = "add"
         try:
