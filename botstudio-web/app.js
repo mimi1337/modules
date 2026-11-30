@@ -1,6 +1,14 @@
 "use strict";
 const $ = id => document.getElementById(id);
-let csrf = "", bots = [], active = "", tab = "commands", edit = null;
+let sessionToken = sessionStorage.getItem("bs_session") || "";
+let backend = sessionStorage.getItem("bs_api") || "";
+let bots = [], active = "", tab = "commands", edit = null;
+function normalizeApi(value) {
+  const url = new URL(value.trim());
+  if (url.protocol !== "https:" || url.username || url.password || url.search || url.hash)
+    throw new Error("API должен иметь HTTPS-адрес без логина, параметров и якоря.");
+  return url.origin + url.pathname.replace(/\/+$/, "");
+}
 const el = (tag, cls, text) => {
   const node = document.createElement(tag);
   if (cls) node.className = cls;
@@ -20,17 +28,20 @@ function notify(text, good = false) {
   node.classList.remove("hidden");
 }
 async function api(path, method = "GET", body) {
-  const options = {method, credentials: "same-origin", headers: {}};
-  if (method !== "GET") options.headers["X-CSRF"] = csrf;
+  if (!backend) throw new Error("Сначала укажи адрес API-сервера.");
+  const options = {method, credentials: "omit", headers: {}};
+  if (sessionToken && path !== "/login") options.headers["Authorization"] = "Bearer " + sessionToken;
   if (body !== undefined) {
     options.headers["Content-Type"] = "application/json";
     options.body = JSON.stringify(body);
   }
-  const r = await fetch("/api" + path, options);
+  const r = await fetch(backend + "/api" + path, options);
   let data;
-  try { data = await r.json(); } catch { throw new Error("Сервер вернул не JSON"); }
+  try { data = await r.json(); } catch { throw new Error("API недоступен или ответ не JSON"); }
   if (!r.ok) {
-    if (r.status === 401 && path !== "/login") loginView();
+    if (r.status === 401 && path !== "/login") {
+      sessionToken = ""; sessionStorage.removeItem("bs_session"); loginView();
+    }
     throw new Error(data.error || "Ошибка " + r.status);
   }
   return data;
@@ -274,11 +285,21 @@ function renderSettings(root, bot) {
   }, "btn danger"));
   panel.append(danger); root.append(panel);
 }
+$("backend").value = backend;
 $("loginForm").onsubmit = async ev => {
+  try {
+    backend = normalizeApi($("backend").value);
+  } catch(e) {
+    $("loginError").textContent = e.message; $("loginError").classList.remove("hidden");
+    return;
+  }
+
   ev.preventDefault();
   try {
     const result = await api("/login", "POST", {password: $("pass").value});
-    csrf = result.csrf;
+    sessionToken = result.session;
+    sessionStorage.setItem("bs_session", sessionToken);
+    sessionStorage.setItem("bs_api", backend);
     $("pass").value = "";
     $("loginError").classList.add("hidden");
     appView(); await refresh();
@@ -299,11 +320,12 @@ $("addBot").onclick = () => openModal("Подключить Telegram-бота", 
 $("refresh").onclick = () => mutate(async () => {});
 $("logout").onclick = async () => {
   try { await api("/logout", "POST"); } catch {}
-  csrf = ""; bots = []; loginView();
+  sessionToken = ""; sessionStorage.removeItem("bs_session"); bots = []; loginView();
 };
 (async () => {
   try {
     const me = await api("/me");
-    csrf = me.csrf; appView(); await refresh();
+    if (!me.authenticated) throw new Error("Not authenticated");
+    appView(); await refresh();
   } catch { loginView(); }
 })();
