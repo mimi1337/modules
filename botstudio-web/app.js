@@ -99,9 +99,9 @@ function updateFiles(){
   }
   if(!Object.keys(project.files).length)list.textContent="Файлов пока нет.";
 }
-function selectFile(name){
+function selectFile(name,skipFlush=false){
   if(!Object.prototype.hasOwnProperty.call(project.files,name))return;
-  try{flushEdits()}catch(e){alert(e.message);return}
+  if(!skipFlush){try{flushEdits()}catch(e){alert(e.message);return}}
   active=name;
   $("editor").value=project.files[name];
   $("active-filename").textContent=name;
@@ -124,7 +124,7 @@ async function createFile(name,text=""){
   if(Object.prototype.hasOwnProperty.call(project.files,name))throw Error("Файл уже существует");
   if(bytes(text)>MAX_FILE||totalSize(project.files)+bytes(text)>MAX_TOTAL)throw Error("Слишком большой файл/проект");
   flushEdits();
-  project.files[name]=text;selectFile(name);await persist();
+  project.files[name]=text;selectFile(name,true);await persist();
 }
 async function start(){
   if(running)return;
@@ -173,7 +173,7 @@ $("login-form").onsubmit=async ev=>{
     $("login").classList.add("hidden");
     $("workspace").classList.remove("hidden");
     active=Object.keys(project.files).includes(project.entry)?project.entry:Object.keys(project.files)[0]||"";
-    if(active)selectFile(active);else{ $("editor").value="";updateFiles() }
+    if(active)selectFile(active,true);else{ $("editor").value="";updateFiles() }
     refreshRunUI();
   }catch(e){$("message").textContent="Неверный пароль или повреждённое хранилище: "+e.message}
   finally{$("login-button").disabled=false}
@@ -195,15 +195,15 @@ $("rename").onclick=async()=>{
     if(name!==old&&Object.prototype.hasOwnProperty.call(project.files,name))throw Error("Имя уже занято");
     flushEdits();
     if(name!==old){project.files[name]=project.files[old];delete project.files[old];active=name;}
-    selectFile(active);await persist();
+    selectFile(active,true);await persist();
   }catch(e){alert(e.message)}
 };
 $("delete").onclick=async()=>{
   if(!active||running||!confirm("Удалить "+active+"?"))return;
   delete project.files[active];
   active=Object.keys(project.files)[0]||"";
-  if(active)selectFile(active);
-  else{$("editor").value="";$("active-filename").textContent="Нет файла";updateFiles();}
+  if(active)selectFile(active,true);
+  else{$("editor").value="";$("active-filename").textContent="Нет файла";updateFiles();refreshRunUI();}
   await persist();
 };
 $("upload-file").onclick=()=>$("file-picker").click();
@@ -226,7 +226,7 @@ $("file-picker").onchange=async event=>{
     if(totalSize(merged)>MAX_TOTAL)throw Error("Превышен лимит проекта 1.9 МБ");
     project.files=merged;
     const first=Object.keys(pending)[0];
-    if(first)selectFile(first);
+    if(first)selectFile(first,true);
     await persist();
   }catch(e){alert(e.message)}
   finally{event.target.value=""}
@@ -250,6 +250,25 @@ $("export").onclick=async()=>{
     setTimeout(()=>URL.revokeObjectURL(url),1500);
     consoleLine("Скачан зашифрованный backup. Пароль нужен для восстановления.","ok");
   }catch(e){alert(e.message)}
+};
+$("import-backup").onclick=()=>$("backup-picker").click();
+$("backup-picker").onchange=async ev=>{
+  const file=ev.target.files?.[0];
+  try{
+    if(!file) return;
+    if(file.size>3000000)throw Error("Резервная копия больше 3 МБ");
+    const raw=await file.text();
+    const restored=await decrypt(raw,password);
+    if(!confirm("Заменить все текущие файлы файлами из backup?"))return;
+    if(running)stop(true);
+    project=restored;
+    active=Object.keys(project.files)[0]||"";
+    if(active)selectFile(active,true);
+    else{$("editor").value="";$("active-filename").textContent="Нет файла";updateFiles();}
+    await persist();
+    consoleLine("Файлы восстановлены из резервной копии.","ok");
+  }catch(e){alert("Не удалось восстановить: "+e.message)}
+  finally{ev.target.value=""}
 };
 window.addEventListener("beforeunload",()=>{if(running)stop(false)});
 $("login-button").textContent=localStorage.getItem(DB)?"🔓 Открыть файлы":"🔐 Создать пароль и открыть";
