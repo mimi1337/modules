@@ -285,7 +285,7 @@ class BotStudioMod(loader.Module):
         if not bots:
             await utils.answer(
                 message,
-                "🤖 <b>BotStudio</b>\\n"
+                "🤖 <b>BotStudio</b>\n"
                 "Ботов пока нет. Добавь первого: <code>.bsadd TOKEN</code> "
                 "в Избранном, затем запусти его: <code>.bsstart ID</code>."
             )
@@ -310,9 +310,9 @@ class BotStudioMod(loader.Module):
             await self.send_panel(transport, chosen, self.owner_id)
             await utils.answer(
                 message,
-                "✅ Панель отправлена в ЛС от <b>@{}</b>.\\n"
+                "✅ Панель отправлена в ЛС от <b>@{}</b>.\n"
                 "Открой этого бота в Telegram и нажми кнопку "
-                "<b>«🛠 Открыть BotStudio»</b>.\\n"
+                "<b>«🛠 Открыть BotStudio»</b>.\n"
                 "Если диалог пуст, сначала нажми /start у бота.".format(
                     self.esc(bots[transport]["username"])
                 )
@@ -616,7 +616,7 @@ class BotStudioMod(loader.Module):
                 }
             })
         except Exception as exc:
-            await self.send(from_ident, chat_id, "❌ Mini App: " + str(exc)[:160])
+            raise RuntimeError("Mini App: " + str(exc)[:160])
 
     async def ui_update(self, from_ident, data):
         if len(data.encode("utf-8")) > 4096:
