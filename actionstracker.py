@@ -20,7 +20,7 @@ class HardActionsTrackerMod(loader.Module):
     REPO_RE = re.compile(r"^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$")
     MAX_REPOS = 12
     MAX_SEEN = 100
-    VERSION = "1.5.0"
+    VERSION = "1.6.0"
 
     def __init__(self):
         self.config = loader.ModuleConfig(
@@ -45,6 +45,102 @@ class HardActionsTrackerMod(loader.Module):
 
     def _save_repos(self, repositories):
         self.set("repositories", repositories)
+
+    def _tracked_runs(self):
+        saved = self.get("tracked_runs", {})
+        return saved if isinstance(saved, dict) else {}
+
+    def _save_runs(self, tracked):
+        self.set("tracked_runs", tracked)
+
+    @staticmethod
+    def _parse_run_url(raw):
+        match = re.search(
+            r"https://(?:www\.)?github\.com/([A-Za-z0-9_.-]+)/([A-Za-z0-9_.-]+)/actions/runs/(\d+)",
+            str(raw or ""), flags=re.I
+        )
+        if not match:
+            return None
+        return "{}/{}".format(match.group(1), match.group(2)), int(match.group(3))
+
+    async def _fetch_run(self, repository, run_id):
+        info = await self._request(
+            "/repos/{}/actions/runs/{}".format(repository, int(run_id))
+        )
+        if not isinstance(info, dict) or int(info.get("id", 0)) != int(run_id):
+            raise RuntimeError("Запуск GitHub Actions не найден.")
+        return info
+
+    async def _track_run(self, repository, run_id):
+        info = await self._fetch_run(repository, run_id)
+        key = "{}#{}".format(repository, run_id)
+        tracked = self._tracked_runs()
+        if key in tracked:
+            return info, False
+        if len(tracked) >= 16:
+            raise ValueError("Лимит 16 отдельных запусков. Используй .gact untrack URL")
+        data = {"repository": repository, "id": run_id, "done": False,
+                "message_id": None, "run": self._compact_run(info)}
+        if self._completed(info):
+            # Explicitly tracking a finished run should still yield its result once.
+            await self._notify(repository, info)
+            data["done"] = True
+        else:
+            compact = self._compact_run(info)
+            compact["_step_info"] = await self._current_step(repository, info)
+            sent = await self._client.send_message(
+                "me", self._progress_text(repository, compact),
+                parse_mode="html", link_preview=False
+            )
+            data["message_id"] = sent.id
+            data["run"] = compact
+        tracked[key] = data
+        self._save_runs(tracked)
+        return info, True
+
+    async def _check_tracked_runs(self):
+        for key, stored in list(self._tracked_runs().items()):
+            if stored.get("done"):
+                continue
+            repository = stored["repository"]
+            run_id = stored["id"]
+            try:
+                info = await self._fetch_run(repository, run_id)
+                tracked = self._tracked_runs()
+                if key not in tracked:
+                    continue
+                entry = tracked[key]
+                if self._completed(info):
+                    mid = entry.get("message_id")
+                    if self._should_notify(info, self.config["notify_cancelled"]):
+                        await self._notify(repository, info, mid)
+                    elif mid:
+                        try:
+                            await self._client.edit_message(
+                                "me", int(mid),
+                                "⏹️ Запуск {} завершён: {}".format(
+                                    run_id, self._esc(info.get("conclusion"))
+                                ), parse_mode="html"
+                            )
+                        except Exception:
+                            pass
+                    entry["done"] = True
+                else:
+                    compact = self._compact_run(info)
+                    compact["_step_info"] = await self._current_step(repository, info)
+                    entry["run"] = compact
+                    if not entry.get("message_id"):
+                        sent = await self._client.send_message(
+                            "me", self._progress_text(repository, compact),
+                            parse_mode="html", link_preview=False
+                        )
+                        entry["message_id"] = sent.id
+                self._save_runs(tracked)
+                self._errors.pop(key, None)
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:
+                self._errors[key] = str(exc)[:220]
 
     def _token(self):
         return str(self.config["github_token"] or "").strip()
@@ -305,6 +401,18 @@ class HardActionsTrackerMod(loader.Module):
                             )
                         except Exception:
                             pass
+                for key, info in list(self._tracked_runs().items()):
+                    if info.get("done") or not info.get("message_id"):
+                        continue
+                    try:
+                        await self._client.edit_message(
+                            "me", int(info["message_id"]),
+                            self._progress_text(
+                                info["repository"], info["run"], self._animation_phase
+                            ), parse_mode="html", link_preview=False
+                        )
+                    except Exception:
+                        pass
             except asyncio.CancelledError:
                 raise
             except Exception:
@@ -461,6 +569,7 @@ class HardActionsTrackerMod(loader.Module):
 
     async def _check_all(self):
         async with self._poll_lock:
+            await self._check_tracked_runs()
             for name in list(self._repos()):
                 try:
                     await self._check_repo(name)
@@ -491,7 +600,7 @@ class HardActionsTrackerMod(loader.Module):
             raw = utils.get_args_raw(message).strip()
         args = raw.split()
         cmd = args[0].lower() if args else "list"
-        known = ("add", "remove", "del", "list", "status", "check", "ping",
+        known = ("add", "remove", "del", "list", "status", "check", "ping", "untrack", "track",
                  "sticker", "test", "help", "?", "version", "step", "progress")
         # A pasted GitHub URL is an 'add' command, whether on one line or many.
         if cmd not in known:
@@ -513,15 +622,18 @@ class HardActionsTrackerMod(loader.Module):
             if cmd in ("help", "?"):
                 await utils.answer(
                     message,
-                    "📡 <b>ActionsTracker v1.5.0</b>\n\n"
+                    "📡 <b>ActionsTracker v1.6.0</b>\n\n"
                     "<code>.gact https://github.com/owner/repo/actions</code> — URL напрямую\n"
-                    "<code>.gact add https://github.com/owner/repo</code> — тоже работает\n"
+                    "<code>.gact add https://github.com/owner/repo</code> — весь репозиторий\n"
+                    "<code>.gact track https://github.com/owner/repo/actions/runs/123</code> — только один запуск\n"
+                    "<code>.gact untrack URL</code> — убрать отдельный запуск\n"
                     "Или ответь <code>.gact</code> на сообщение со ссылкой.\n"
                     "<code>.gact remove owner/repo</code> — перестать следить\n"
                     "<code>.gact list</code> — репозитории\n"
                     "<code>.gact status</code> — состояние и ошибки\n"
                     "<code>.gact check</code> — проверить сейчас\n"
                     "<code>.gact step</code> — текущий job и шаг сборки\n"
+                    "<code>.gact step URL</code> — шаг конкретного запуска\n"
                     "<code>.gact sticker</code> — ответом на стикер выбрать победный стикер\n"
                     "<code>.gact sticker off</code> — без стикера\n"
                     "<code>.gact test success</code> — тестовое уведомление и стикер\n"
@@ -531,7 +643,25 @@ class HardActionsTrackerMod(loader.Module):
                     "Уведомления приходят в Избранное при завершении новых сборок."
                 )
                 return
-            if cmd == "add":
+            if cmd in ("add", "track"):
+                candidate = " ".join(args[1:])
+                run_target = self._parse_run_url(candidate)
+                if run_target:
+                    async with self._poll_lock:
+                        run, created = await self._track_run(*run_target)
+                    await utils.answer(
+                        message,
+                        ("✅ Отслеживаю именно запуск <code>#{}</code>.\n"
+                         "📦 <code>{}</code>\n"
+                         "⏳ Статус: <b>{}</b>\n"
+                         "Уведомление о ходе сборки отправлено в Избранное.").format(
+                            run_target[1], self._esc(run_target[0]),
+                            self._esc(run.get("conclusion") or run.get("status")),
+                        ) if created else "ℹ️ Этот запуск уже отслеживается."
+                    )
+                    return
+                if cmd == "track":
+                    raise ValueError("Для отдельной сборки нужна ссылка /actions/runs/ID")
                 if len(args) != 2:
                     raise ValueError("Пример: .gact https://github.com/mimi1337/freshGram-new/actions")
                 name = self._repo_key(args[1])
@@ -551,6 +681,18 @@ class HardActionsTrackerMod(loader.Module):
                     "Старые завершённые сборки пропущены. Новые уведомления будут "
                     "приходить в Избранное.".format(self._esc(name))
                 )
+                return
+            if cmd == "untrack":
+                found = self._parse_run_url(" ".join(args[1:]))
+                if not found:
+                    raise ValueError("Используй .gact untrack https://github.com/owner/repo/actions/runs/123")
+                key = "{}#{}".format(*found)
+                tracked = self._tracked_runs()
+                if key not in tracked:
+                    raise ValueError("Этот запуск не отслеживается.")
+                tracked.pop(key, None)
+                self._save_runs(tracked)
+                await utils.answer(message, "✅ Остановил слежение за запуском #{}".format(found[1]))
                 return
             if cmd in ("remove", "del"):
                 if len(args) != 2:
@@ -578,6 +720,14 @@ class HardActionsTrackerMod(loader.Module):
                             "⚠️ " + self._esc(self._errors[repo]) if repo in self._errors else "✅ Мониторинг работает"
                         )
                     )
+                tracked = self._tracked_runs()
+                if tracked:
+                    lines.append("\n🎯 <b>Отдельные запуски:</b>")
+                    for info in tracked.values():
+                        lines.append("<code>{} #{}</code> · {}".format(
+                            self._esc(info["repository"]), info["id"],
+                            "завершён" if info.get("done") else "отслеживается"
+                        ))
                 if cmd == "status":
                     lines += [
                         "",
@@ -595,7 +745,7 @@ class HardActionsTrackerMod(loader.Module):
                 return
             if cmd == "ping":
                 saved = await self._client.send_message(
-                    "me", "📬 <b>ActionsTracker v1.4.0</b>\n"
+                    "me", "📬 <b>ActionsTracker v1.6.0</b>\n"
                     "Тест связи: уведомления в Избранное работают ✅",
                     parse_mode="html", link_preview=False
                 )
@@ -604,6 +754,18 @@ class HardActionsTrackerMod(loader.Module):
                 )
                 return
             if cmd in ("step", "progress"):
+                target = self._parse_run_url(" ".join(args[1:]))
+                if target:
+                    run = await self._fetch_run(*target)
+                    step = await self._current_step(target[0], run)
+                    await utils.answer(
+                        message, "🎯 <b>Запуск #{}</b>\n📦 <code>{}</code>\n"
+                        "Статус: <b>{}</b>\n{}".format(
+                            target[1], self._esc(target[0]),
+                            self._esc(run.get("conclusion") or run.get("status")), step
+                        )
+                    )
+                    return
                 repos = self._repos()
                 if not repos:
                     raise ValueError("Добавь репозиторий командой .gact add URL")
