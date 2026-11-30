@@ -1,48 +1,57 @@
-# BotStudio Web
+# BotStudio Web — GitHub Pages + API
 
-Standalone web dashboard for Telegram Bot API bots by @hardst1ly. **Not a Hikka module**.
+**Веб-интерфейс (GitHub Pages):** https://mimi1337.github.io/modules/botstudio-web/
 
-## Features
-Password login, bot creation from BotFather token, start/stop, command and button editor, import/export without tokens, JSON persistence.
+Автор: @hardst1ly. Это обычный веб-сайт, не Telegram Mini App и не Hikka-модуль.
 
-## Install on Ubuntu VPS
+## Как устроено
 
-1. Install Python 3.8+, python3-venv, git and Caddy.
-2. Clone the repo and install requirements:
+GitHub Pages раздаёт только HTML, CSS и JavaScript. Для запуска/остановки Telegram-ботов, безопасного хранения токенов и работы Telegram Bot API нужен сервер Python (API).
 
-    git clone https://github.com/mimi1337/modules.git
-    cd modules/botstudio-web
-    python3 -m venv .venv
-    .venv/bin/pip install -r requirements.txt
+### 1. Включить GitHub Pages
 
-3. Set environment variables and start:
+Repo `mimi1337/modules` → Settings → Pages → Deploy from a branch → `main` / `(root)`. После успешной публикации зайди на https://mimi1337.github.io/modules/botstudio-web/
 
-    export BOTSTUDIO_PASSWORD='YOUR_LONG_RANDOM_PASSWORD'
-    export BOTSTUDIO_HOST='127.0.0.1'
-    export BOTSTUDIO_PORT='8765'
-    export BOTSTUDIO_SECURE_COOKIE='1'
-    .venv/bin/python server.py
+### 2. Запустить API на Ubuntu VPS
 
-For persistent operation use a dedicated systemd service and an EnvironmentFile (chmod 600). **Never commit the password or data/ folder to GitHub.**
+```bash
+git clone https://github.com/mimi1337/modules.git
+cd modules/botstudio-web
+python3 -m venv .venv
+.venv/bin/pip install -r requirements.txt
+export BOTSTUDIO_PASSWORD='УКАЖИ_ДЛИННЫЙ_СЛУЧАЙНЫЙ_ПАРОЛЬ'
+export BOTSTUDIO_HOST='127.0.0.1'
+export BOTSTUDIO_PORT='8765'
+export BOTSTUDIO_ALLOWED_ORIGIN='https://mimi1337.github.io'
+.venv/bin/python server.py
+```
 
-## HTTPS
+Для постоянной работы используй systemd и закрытый EnvironmentFile (chmod 600); не оставляй процесс в SSH-терминале.
 
-Set a DNS A record for e.g. panel.example.com to your VPS. Caddyfile:
+### 3. Домен и HTTPS для API
 
-    panel.example.com {
-        reverse_proxy 127.0.0.1:8765
-    }
+GitHub Pages работает через HTTPS и браузер **не разрешит** обращаться к HTTP API. Нужен HTTPS-адрес API на VPS (например `https://api.example.com`) с DNS-записью на IP сервера.
 
-Reload Caddy and open https://panel.example.com. Keep the backend bound to 127.0.0.1; do not expose port 8765 publicly. For local HTTP testing only, set BOTSTUDIO_SECURE_COOKIE=0.
+Caddyfile:
 
-## Migrating from Hikka BotStudio
+```caddyfile
+api.example.com {
+    reverse_proxy 127.0.0.1:8765
+}
+```
 
-This app runs independently from Hikka. Re-add your bot token in the web panel. You can export commands/buttons from the old Hikka module with .bsexport ID, and import the JSON in this web dashboard. **Stop the old Hikka bot before starting the same bot here**, or Telegram getUpdates polling conflicts will occur.
+Для Caddy открой порты 80/443, выполни `sudo systemctl reload caddy` и проверь сертификат. **Не открывай 8765 наружу.** В веб-панели вставь `https://api.example.com` в поле API и войди с `BOTSTUDIO_PASSWORD`.
 
-## Security
+API ограничивает CORS на `BOTSTUDIO_ALLOWED_ORIGIN`, использует подписанные Bearer-сессии и не отправляет Telegram-токены в браузер.
 
-The login password is only read from BOTSTUDIO_PASSWORD. Session cookies use HttpOnly + SameSite=Strict and are signed. Mutating requests require CSRF token. Bot tokens remain in private data/bots.json (mode 0600) on the server, never returned to the web UI.
+### Перенос ботов из Hikka
+
+Это отдельный проект. Экспортируй настройки старой Hikka командой `.bsexport ID`, затем импортируй JSON через новую веб-панель. Переподключи токен от BotFather. **Останови старый Hikka polling** до запуска бота через новую панель, иначе будет конфликт Telegram `getUpdates`.
+
+### Безопасность
+
+Токены лежат в `data/bots.json` на VPS, права `0600`. Папка `data/` добавлена в `.gitignore`. Пароль необходимо хранить вне GitHub. Не передавай токены и пароль в публичных сообщениях. Сеанс браузера хранится в `sessionStorage` и истекает через 12 часов.
 
 ## API
 
-GET /api/me, POST /api/login, POST /api/logout, GET/POST /api/bots, PUT/DELETE /api/bots/{id}, POST /api/bots/{id}/start, POST /api/bots/{id}/stop.
+`POST /api/login`, `GET /api/me`, `POST /api/logout`, `GET/POST /api/bots`, `PUT/DELETE /api/bots/{id}`, `POST /api/bots/{id}/start`, `POST /api/bots/{id}/stop`.
