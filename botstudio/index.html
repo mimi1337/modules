@@ -1,0 +1,157 @@
+<!doctype html>
+<html lang="ru">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<meta name="theme-color" content="#10131c">
+<title>BotStudio — by hardst1ly</title>
+<script src="https://telegram.org/js/telegram-web-app.js"></script>
+<style>
+:root{color-scheme:dark;--bg:#0c1019;--card:#171d2a;--card2:#1f2737;--border:#30394b;--text:#eef2fa;--muted:#97a6bf;--accent:#786bff;--accent2:#a290ff;--red:#ff637c;--green:#58d6a2}
+*{box-sizing:border-box}body{margin:0;color:var(--text);background:radial-gradient(ellipse at 90% -5%,#34307b55,transparent 45%),var(--bg);font:15px/1.45 system-ui,-apple-system,"Segoe UI",sans-serif}
+main{max-width:720px;margin:auto;padding:22px 16px 110px}
+header{display:flex;align-items:center;justify-content:space-between;margin:2px 0 25px}h1{font-size:27px;letter-spacing:-.7px;margin:0}h2{font-size:20px;margin:0 0 12px}h3{font-size:16px;margin:0}
+.brand{font-size:12px;font-weight:800;letter-spacing:2px;color:var(--accent2);text-transform:uppercase}
+.pill{background:#232b3b;color:#bac5dd;padding:5px 9px;border-radius:99px;font-size:11px}
+.panel{background:linear-gradient(130deg,#1b2233,#151b27);border:1px solid var(--border);border-radius:19px;padding:17px;margin:12px 0;box-shadow:0 10px 35px #0002}
+.heading{display:flex;align-items:center;justify-content:space-between;gap:8px}.small{color:var(--muted);font-size:13px}.muted{color:var(--muted)}.status{display:inline-flex;align-items:center;gap:7px;font-size:12px;color:var(--muted)}
+.dot{width:9px;height:9px;background:#8b93a4;border-radius:50%}.dot.on{background:var(--green);box-shadow:0 0 12px #58d6a277}
+.btn{border:1px solid var(--border);border-radius:12px;padding:10px 13px;color:var(--text);background:#252d40;cursor:pointer;font:inherit;font-weight:600}
+.btn:active{transform:scale(.98)}.btn.primary{border-color:transparent;background:linear-gradient(100deg,#695cfa,#9374fb)}.btn.danger{color:#ff91a4;background:#3b202d;border-color:#60303d}.btn.ghost{background:transparent}
+.btn.tiny{padding:7px 10px;font-size:12px}.btn:disabled{opacity:.4}
+button:focus-visible,input:focus-visible,textarea:focus-visible,select:focus-visible{outline:2px solid var(--accent2)}
+.tabs{display:flex;gap:7px;overflow:auto;margin:15px 0 20px}.tabs .btn{white-space:nowrap;font-size:13px}
+.tabs .btn.active{background:#39336f;border-color:#776ae1}
+.botpicker{width:100%;background:var(--card2);color:var(--text);border:1px solid var(--border);border-radius:12px;padding:13px;font:inherit;margin:10px 0}
+input,textarea{width:100%;color:var(--text);background:#111825;border:1px solid var(--border);border-radius:12px;padding:11px 12px;font:inherit}
+textarea{min-height:110px;resize:vertical}label{font-size:12px;color:var(--muted);display:block;margin:12px 0 6px}
+.item{display:flex;align-items:center;justify-content:space-between;gap:9px;padding:12px 0;border-top:1px solid #30394b}
+.item:first-child{border:0}.item-title{font-weight:650;word-break:break-word}.code{font:13px ui-monospace,SFMono-Regular,monospace;color:#bcafff}
+.row{display:flex;gap:9px;flex-wrap:wrap;align-items:center}.grow{flex:1}.space{height:8px}
+.footer{position:fixed;bottom:0;left:0;right:0;padding:12px max(16px,env(safe-area-inset-right)) calc(12px + env(safe-area-inset-bottom));background:#121724ed;backdrop-filter:blur(13px);border-top:1px solid var(--border);display:flex;gap:10px;justify-content:center}
+.footer>*{max-width:480px;flex:1}.notice{padding:12px;border:1px solid #615133;border-radius:12px;color:#e7d5a9;background:#2d281d;font-size:13px}
+.empty{text-align:center;padding:25px 10px;color:var(--muted)}
+dialog{background:#171d2a;color:var(--text);border:1px solid #465066;border-radius:19px;max-width:min(96vw,520px);width:100%;padding:20px;box-shadow:0 16px 80px #000b}
+dialog::backdrop{background:#000a}dialog h2{margin-bottom:16px}.credits{font-size:12px;color:var(--muted);margin-top:10px}
+</style>
+</head>
+<body>
+<main>
+<header><div><div class="brand">HARDST1LY LABS</div><h1>🤖 BotStudio</h1></div><span class="pill">MINI APP · v1</span></header>
+<div id="warning" class="notice" hidden></div>
+<div id="overview"></div>
+<div class="tabs" id="tabs"></div>
+<div id="content"></div>
+<div class="credits">Автор: @hardst1ly · Настройки сохраняются в Hikka</div>
+</main>
+<div class="footer"><button id="save" class="btn primary" disabled>💾 Сохранить изменения</button><button id="discard" class="btn ghost">Сброс</button></div>
+<dialog id="editor"><h2 id="editTitle">Редактор</h2><div id="editFields"></div><div class="row" style="margin-top:18px"><button class="btn primary grow" id="ok">Готово</button><button class="btn ghost" id="cancel">Отмена</button></div></dialog>
+<script>
+(() => {
+"use strict";
+const tg=window.Telegram?.WebApp;
+tg?.ready();tg?.expand();
+tg?.setHeaderColor("#10131c");tg?.setBackgroundColor("#0c1019");
+const $=x=>document.getElementById(x);
+const el=(tag,cl,txt)=>{const v=document.createElement(tag);if(cl)v.className=cl;if(txt!==undefined)v.textContent=txt;return v};
+const button=(txt,fn,cls="btn")=>{const b=el("button",cls,txt);b.onclick=fn;return b};
+const own=x=>Object.prototype.hasOwnProperty.call(x||{},x);
+function decode(s){try{let b=s.replace(/-/g,"+").replace(/_/g,"/");b+="=".repeat((4-b.length%4)%4);return JSON.parse(new TextDecoder().decode(Uint8Array.from(atob(b),x=>x.charCodeAt(0))))}catch{return null}}
+const src=(location.hash.match(/state=([^&]+)/)||[])[1];
+let data=src?decode(src):null;
+if(!data||!Array.isArray(data.bots)){data={bots:[],selected:"",truncated:false};}
+const original=JSON.stringify(data);
+let active=data.selected||data.bots[0]?.id||"";
+let tab="commands",ops=[];
+const warning=$("warning");
+const showWarning=t=>{warning.hidden=false;warning.textContent=t};
+if(!tg)showWarning("Открой Mini App через кнопку в Telegram-боте. В обычном браузере сохранение недоступно.");
+if(!src)showWarning("Нет данных панели. Отправь /panel своему боту и открой кнопку «BotStudio».");
+else if(data.truncated)showWarning("Часть настроек не помещается в Telegram-ссылку. Открой /panel ID нужного бота для полного редактирования.");
+
+function current(){return data.bots.find(x=>x.id===active)}
+function queue(o){ops.push(o);$("save").disabled=!ops.length||!tg;render()}
+function box(title){const p=el("section","panel");p.append(el("h2","",title));return p}
+function showEditor(title,fields,onSubmit){
+const dialog=$("editor"),area=$("editFields");$("editTitle").textContent=title;area.replaceChildren();
+const inputs={};
+for(const f of fields){const lab=el("label","",f.label);const inp=el(f.multiline?"textarea":"input");inp.value=f.value||"";inp.maxLength=f.max||3000;inp.placeholder=f.placeholder||"";area.append(lab,inp);inputs[f.key]=inp;}
+const submit=()=>{const v={};for(const k of Object.keys(inputs))v[k]=inputs[k].value.trim();const err=onSubmit(v);if(err){tg?.showAlert?.(err)||alert(err);return;}dialog.close();render()};
+$("ok").onclick=submit;$("cancel").onclick=()=>dialog.close();dialog.showModal();
+}
+function render(){
+const ov=$("overview");ov.replaceChildren();
+const p=box("Панель управления");
+const select=el("select","botpicker");for(const b of data.bots){const opt=el("option","", "@"+b.username+" · "+b.id);opt.value=b.id;select.append(opt)}
+if(data.bots.length){select.value=active;select.onchange=()=>{active=select.value;tab="commands";render()};p.append(select)}
+else{p.append(el("p","small","Ботов пока нет. Добавь через .bsadd TOKEN в «Избранном»."))}
+const b=current();
+if(b){const state=el("div","heading"),left=el("div","status");
+const dot=el("span","dot"+(b.enabled?" on":""));left.append(dot,el("span","",b.enabled?"Запущен":"Остановлен"));state.append(left,
+button(b.enabled?"⏹ Остановить":"▶ Запустить",()=>{b.enabled=!b.enabled;queue({type:"toggle",id:b.id,enabled:b.enabled})},b.enabled?"btn tiny danger":"btn tiny primary"));
+p.append(state);
+const count=el("p","small",Object.keys(b.commands||{}).length+" команд · "+Object.values(b.buttons||{}).reduce((a,x)=>a+x.length,0)+" кнопок");
+p.append(count);
+}
+ov.append(p);
+const tabs=$("tabs");tabs.replaceChildren();
+for(const [key,title] of [["commands","⚡ Команды"],["buttons","🔘 Кнопки"],["info","⚙️ Инфо"]]){
+ tabs.append(button(title,()=>{tab=key;render()}, "btn"+(tab===key?" active":"")));
+}
+const root=$("content");root.replaceChildren();
+if(!b){root.append(el("div","empty","Добавь бота через Hikka, затем открой /panel"));return;}
+if(tab==="commands")renderCommands(root,b);
+if(tab==="buttons")renderButtons(root,b);
+if(tab==="info")renderInfo(root,b);
+$("save").textContent="💾 Сохранить"+(ops.length?" ("+ops.length+")":"");
+$("save").disabled=!ops.length||!tg;
+}
+function renderCommands(root,b){
+const p=box("Команды"),h=el("div","row");
+h.append(button("＋ Добавить команду",()=>showEditor("Новая команда",[
+{key:"name",label:"Имя команды (без /)",placeholder:"help",max:32},
+{key:"text",label:"Текст ответа",multiline:true,max:3000}
+],v=>{let name=v.name.toLowerCase();if(!/^[a-z][a-z0-9_]{0,31}$/.test(name))return"Некорректное имя";if(!v.text||v.text.length>3000)return"Текст от 1 до 3000 символов";b.commands[name]=v.text;queue({type:"command_put",id:b.id,name,text:v.text});} ),"btn primary"));
+p.append(h);
+for(const [name,text] of Object.entries(b.commands||{})){
+const row=el("div","item"),block=el("div","grow");block.append(el("div","item-title","/"+name),el("div","small",text.slice(0,110)));
+const actions=el("div","row");
+actions.append(button("✏️",()=>showEditor("Редактировать /"+name,[{key:"text",label:"Ответ",value:text,multiline:true,max:3000}],v=>{if(!v.text)return"Ответ пуст";b.commands[name]=v.text;queue({type:"command_put",id:b.id,name,text:v.text})}),"btn tiny"));
+actions.append(button("✕",()=>{if(!confirm("Удалить /"+name+"?"))return;delete b.commands[name];delete b.buttons[name];queue({type:"command_del",id:b.id,name})},"btn tiny danger"));
+row.append(block,actions);p.append(row);
+}
+root.append(p);
+}
+function renderButtons(root,b){
+const p=box("Inline-кнопки");
+let cmds=Object.keys(b.commands||{});
+if(!cmds.length){p.append(el("p","small","Сначала создай команду."));root.append(p);return}
+let name=window.__chosenCmd;if(!cmds.includes(name))name=cmds[0];window.__chosenCmd=name;
+const sel=el("select","botpicker");for(const x of cmds){const opt=el("option","", "/"+x);opt.value=x;sel.append(opt)}
+sel.value=name;sel.onchange=()=>{window.__chosenCmd=sel.value;render()};p.append(sel);
+p.append(button("＋ Добавить кнопку",()=>showEditor("Новая кнопка",[
+{key:"title",label:"Название",max:45,placeholder:"📚 Каталог"},
+{key:"reply",label:"Ответ при нажатии",multiline:true,max:3000}
+],v=>{if(!v.title||v.title.length>45||!v.reply||v.reply.length>3000)return"Проверь название и ответ";b.buttons[name] ||= [];if(b.buttons[name].length>=16)return"Не более 16 кнопок";b.buttons[name].push({title:v.title,reply:v.reply});queue({type:"button_add",id:b.id,name,title:v.title,reply:v.reply})}),"btn primary"));
+const buttons=b.buttons[name]||[];
+buttons.forEach((x,i)=>{const row=el("div","item"),label=el("div","grow");label.append(el("div","item-title",x.title),el("div","small",x.reply.slice(0,110)));
+row.append(label,button("✕",()=>{if(!confirm("Удалить кнопку?"))return;buttons.splice(i,1);queue({type:"button_del",id:b.id,name,index:i})},"btn tiny danger"));p.append(row)});
+if(!buttons.length)p.append(el("div","empty","Кнопок нет"));
+root.append(p);
+}
+function renderInfo(root,b){const p=box("Настройки и подключение");p.append(el("p","small","Бот: @"+b.username+" · Telegram ID: "+b.id));
+p.append(el("p","small","Токены здесь никогда не отображаются. Создать нового бота: .bsadd TOKEN в Избранном."));
+p.append(el("p","small","После сохранения Mini App закроется. Для обновления интерфейса снова отправь /panel тому же боту."));
+p.append(el("p","small","Если панель неполная, открой /panel "+b.id+"."));
+root.append(p)}
+$("save").onclick=()=>{if(!tg||!ops.length)return;
+const body=JSON.stringify({v:1,ops});
+if(new TextEncoder().encode(body).length>3800){tg.showAlert("Слишком много изменений за раз (предел 3.8 КБ). Нажми Сброс и редактируй меньшими порциями.");return;}
+tg.showConfirm("Сохранить "+ops.length+" изменений в Hikka?",ok=>{if(ok)tg.sendData(body)});
+};
+$("discard").onclick=()=>{if(ops.length&&!confirm("Сбросить несохранённые изменения?"))return;data=JSON.parse(original);ops=[];active=data.selected||data.bots[0]?.id||"";render()};
+render();
+})();
+</script>
+</body>
+</html>
