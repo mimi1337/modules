@@ -84,7 +84,7 @@ const ov=$("overview");ov.replaceChildren();
 const p=box("Панель управления");
 p.append(button("＋ Подключить нового бота",()=>showEditor("Добавить бота",[
 {key:"token",label:"Токен от @BotFather",placeholder:"123456789:AA...",max:180,secret:true}
-],v=>{if(!/^\\d{5,20}:[A-Za-z0-9_-]{20,}$/.test(v.token))return"Неверный формат токена";queue({type:"bot_add",token:v.token});}),"btn primary"));
+],v=>{if(!/^\d{5,20}:[A-Za-z0-9_-]{20,}$/.test(v.token))return"Неверный формат токена";queue({type:"bot_add",token:v.token});}),"btn primary"));
 const select=el("select","botpicker");for(const b of data.bots){const opt=el("option","", "@"+b.username+" · "+b.id);opt.value=b.id;select.append(opt)}
 if(data.bots.length){select.value=active;select.onchange=()=>{active=select.value;tab="commands";render()};p.append(select)}
 else{p.append(el("p","small","Ботов пока нет. Добавь через .bsadd TOKEN в «Избранном»."))}
