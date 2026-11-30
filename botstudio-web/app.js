@@ -1,331 +1,203 @@
 "use strict";
+// BotStudio Local: GitHub Pages cannot execute bots or protect public HTML.
+// All editor state is AES-GCM encrypted in this browser with a password.
 const $ = id => document.getElementById(id);
-let sessionToken = sessionStorage.getItem("bs_session") || "";
-let backend = sessionStorage.getItem("bs_api") || "";
-let bots = [], active = "", tab = "commands", edit = null;
-function normalizeApi(value) {
-  const url = new URL(value.trim());
-  if (url.protocol !== "https:" || url.username || url.password || url.search || url.hash)
-    throw new Error("API должен иметь HTTPS-адрес без логина, параметров и якоря.");
-  return url.origin + url.pathname.replace(/\/+$/, "");
+const KEY = "botstudio_encrypted_v1";
+const enc = new TextEncoder(), dec = new TextDecoder();
+let state = {bots:[]}, passphrase = "", selected = "", tab = "commands";
+const e = (t,cl,txt) => {const n=document.createElement(t); if(cl)n.className=cl;if(txt!==undefined)n.textContent=txt;return n};
+const btn = (text,handler,cl="btn")=>{const b=e("button",cl,text);b.type="button";b.onclick=handler;return b};
+const b64 = a => btoa(String.fromCharCode(...a));
+const from64 = s => Uint8Array.from(atob(s),x=>x.charCodeAt(0));
+async function keyFor(pass,salt){
+ const base=await crypto.subtle.importKey("raw",enc.encode(pass),"PBKDF2",false,["deriveKey"]);
+ return crypto.subtle.deriveKey({name:"PBKDF2",salt,iterations:220000,hash:"SHA-256"},base,
+ {name:"AES-GCM",length:256},false,["encrypt","decrypt"]);
 }
-const el = (tag, cls, text) => {
-  const node = document.createElement(tag);
-  if (cls) node.className = cls;
-  if (text !== undefined) node.textContent = text;
-  return node;
+async function seal(obj,pass){
+ const salt=crypto.getRandomValues(new Uint8Array(16)),iv=crypto.getRandomValues(new Uint8Array(12));
+ const key=await keyFor(pass,salt);
+ const cipher=await crypto.subtle.encrypt({name:"AES-GCM",iv},key,enc.encode(JSON.stringify(obj)));
+ return JSON.stringify({v:1,s:b64(salt),i:b64(iv),d:b64(new Uint8Array(cipher))});
+}
+async function unseal(blob,pass){
+ const o=JSON.parse(blob);
+ if(o.v!==1||!o.s||!o.i||!o.d)throw Error("Неверный формат");
+ const key=await keyFor(pass,from64(o.s));
+ const plain=await crypto.subtle.decrypt({name:"AES-GCM",iv:from64(o.i)},key,from64(o.d));
+ const data=JSON.parse(dec.decode(plain));
+ if(!Array.isArray(data.bots))throw Error("Повреждённые данные");
+ return data;
+}
+const message=(txt,good=false)=>{
+ const n=$("notice");n.textContent=txt;n.className="banner"+(good?" success":"");
 };
-const button = (label, fn, cls = "btn") => {
-  const node = el("button", cls, label);
-  node.type = "button";
-  node.onclick = fn;
-  return node;
-};
-function notify(text, good = false) {
-  const node = $("notice");
-  node.textContent = text;
-  node.className = "banner" + (good ? " success" : "");
-  node.classList.remove("hidden");
+async function save(){
+ if(!passphrase)throw Error("Сначала войди");
+ localStorage.setItem(KEY,await seal(state,passphrase));
+ message("💾 Сохранено в этом браузере (AES-GCM).",true);
 }
-async function api(path, method = "GET", body) {
-  if (!backend) throw new Error("Сначала укажи адрес API-сервера.");
-  const options = {method, credentials: "omit", headers: {}};
-  if (sessionToken && path !== "/login") options.headers["Authorization"] = "Bearer " + sessionToken;
-  if (body !== undefined) {
-    options.headers["Content-Type"] = "application/json";
-    options.body = JSON.stringify(body);
-  }
-  const r = await fetch(backend + "/api" + path, options);
-  let data;
-  try { data = await r.json(); } catch { throw new Error("API недоступен или ответ не JSON"); }
-  if (!r.ok) {
-    if (r.status === 401 && path !== "/login") {
-      sessionToken = ""; sessionStorage.removeItem("bs_session"); loginView();
-    }
-    throw new Error(data.error || "Ошибка " + r.status);
-  }
-  return data;
+function modal(title,fields,onSave){
+ $("modalTitle").textContent=title;
+ const root=$("fields");root.replaceChildren();
+ const inputs={};
+ for(const f of fields){
+  const input=e(f.multi?"textarea":"input"),label=e("label","",f.label);
+  input.value=f.value||"";input.placeholder=f.placeholder||"";input.maxLength=f.max||3000;
+  if(f.password)input.type="password";
+  root.append(label,input);inputs[f.name]=input;
+ }
+ $("modalForm").onsubmit=async ev=>{
+  ev.preventDefault();const v={};for(const [k,input] of Object.entries(inputs))v[k]=input.value.trim();
+  try{await onSave(v);await save();$("modal").close();render()}catch(err){alert(err.message)}
+ };
+ $("modal").showModal();
 }
-function loginView() {
-  $("login").classList.remove("hidden");
-  $("app").classList.add("hidden");
+$("closeModal").onclick=()=>$("modal").close();
+function bot(){return state.bots.find(x=>x.id===selected)}
+function mkPanel(title){const p=e("div","panel");p.append(e("h2","",title));return p}
+function render(){
+ const list=$("bots");list.replaceChildren();
+ if(!state.bots.length)list.append(e("p","muted","Пока нет проектов."));
+ for(const b of state.bots){
+  const row=btn("🤖 "+b.name,()=>{selected=b.id;tab="commands";render()},"bot"+(b.id===selected?" active":""));
+  row.append(e("div","muted mono",b.username?"@"+b.username:"Локальный проект"));
+  list.append(row);
+ }
+ const work=$("workspace");work.replaceChildren();const b=bot();
+ if(!b){work.append(e("div","panel empty","Создай проект бота. Его можно экспортировать в JSON."));return}
+ const h=mkPanel(b.name),info=e("div","row between");
+ info.append(e("span","muted","Локальный конструктор · не запускает бота"),
+ btn("✏️ Имя",()=>modal("Переименовать",[{name:"name",label:"Название",value:b.name,max:80},{name:"username",label:"Username (необязательно)",value:b.username,max:64}],async v=>{
+  if(!v.name)throw Error("Название обязательно");
+  b.name=v.name;b.username=v.username;
+ })));
+ h.append(info);work.append(h);
+ const tabs=e("div","tabs");
+ for(const [k,t] of [["commands","⚡ Команды"],["buttons","🔘 Кнопки"],["settings","⚙️ Данные"]])
+ tabs.append(btn(t,()=>{tab=k;render()},"btn"+(tab===k?" active":"")));
+ work.append(tabs);
+ if(tab==="commands")renderCommands(work,b);
+ if(tab==="buttons")renderButtons(work,b);
+ if(tab==="settings")renderSettings(work,b);
 }
-function appView() {
-  $("login").classList.add("hidden");
-  $("app").classList.remove("hidden");
+function renderCommands(root,b){
+ const p=mkPanel("Команды");
+ p.append(btn("＋ Создать команду",()=>modal("Новая команда",[
+ {name:"cmd",label:"Имя без /",max:32,value:"help"},
+ {name:"reply",label:"Ответ",multi:true,max:3000}
+ ],async v=>{
+  const cmd=v.cmd.toLowerCase();if(!/^[a-z][a-z0-9_]{0,31}$/.test(cmd))throw Error("Неверное имя команды");
+  if(!v.reply)throw Error("Ответ пуст");
+  if(Object.keys(b.commands).length>=50&&!Object.hasOwn(b.commands,cmd))throw Error("Максимум 50 команд");
+  b.commands[cmd]=v.reply;
+ }),"btn primary"));
+ for(const [cmd,text] of Object.entries(b.commands)){
+  const row=e("div","item"),wrap=e("div","row between"),info=e("div","grow");
+  info.append(e("div","title","/"+cmd),e("div","preview",text));
+  const actions=e("div","row");
+  actions.append(btn("✏️",()=>modal("/"+cmd,[{name:"reply",label:"Ответ",multi:true,max:3000,value:text}],async v=>{
+   if(!v.reply)throw Error("Ответ пуст");b.commands[cmd]=v.reply;
+  }),"btn small"));
+  actions.append(btn("✕",async()=>{
+   if(!confirm("Удалить /"+cmd+"?"))return;delete b.commands[cmd];delete b.buttons[cmd];await save();render();
+  },"btn small danger"));
+  wrap.append(info,actions);row.append(wrap);p.append(row);
+ }
+ root.append(p);
 }
-function openModal(title, fields, onSave) {
-  $("modalTitle").textContent = title;
-  const root = $("fields");
-  root.replaceChildren();
-  const inputs = {};
-  for (const f of fields) {
-    const lab = el("label", "", f.label);
-    const input = el(f.multi ? "textarea" : "input");
-    input.value = f.value ?? "";
-    input.maxLength = f.max || 3000;
-    input.placeholder = f.placeholder || "";
-    if (f.secret) {
-      input.type = "password";
-      input.autocomplete = "off";
-    }
-    root.append(lab, input);
-    inputs[f.key] = input;
-  }
-  edit = async () => {
-    const values = {};
-    for (const [key, input] of Object.entries(inputs)) values[key] = input.value.trim();
-    await onSave(values);
-    $("modal").close();
-  };
-  $("modal").showModal();
+function renderButtons(root,b){
+ const p=mkPanel("Inline-кнопки"),cmds=Object.keys(b.commands);
+ if(!cmds.length){p.append(e("p","muted","Сначала создай команду."));root.append(p);return}
+ let cmd=window.selectedCommand;if(!cmds.includes(cmd))cmd=cmds[0];window.selectedCommand=cmd;
+ const selector=e("select","btn");selector.style.width="100%";
+ for(const name of cmds){const opt=e("option","", "/"+name);opt.value=name;selector.append(opt)}
+ selector.value=cmd;selector.onchange=()=>{window.selectedCommand=selector.value;render()};p.append(selector);
+ p.append(btn("＋ Добавить кнопку",()=>modal("Новая кнопка",[
+  {name:"title",label:"Надпись",max:45},{name:"reply",label:"Текст при нажатии",max:3000,multi:true}
+ ],async v=>{
+  if(!v.title||!v.reply)throw Error("Заполни поля");
+  const a=b.buttons[cmd] ||= [];if(a.length>=16)throw Error("Максимум 16 кнопок");
+  a.push({title:v.title,reply:v.reply});
+ }),"btn primary"));
+ for(const [i,item] of (b.buttons[cmd]||[]).entries()){
+  const row=e("div","item"),wrap=e("div","row between"),info=e("div","grow");
+  info.append(e("div","title",item.title),e("div","preview",item.reply));
+  const actions=e("div","row");
+  actions.append(btn("✏️",()=>modal("Редактор кнопки",[
+    {name:"title",label:"Надпись",value:item.title,max:45},
+    {name:"reply",label:"Ответ",value:item.reply,max:3000,multi:true}
+  ],async v=>{if(!v.title||!v.reply)throw Error("Заполни поля");b.buttons[cmd][i]={title:v.title,reply:v.reply}}),"btn small"));
+  actions.append(btn("✕",async()=>{if(!confirm("Удалить кнопку?"))return;b.buttons[cmd].splice(i,1);await save();render()},"btn small danger"));
+  wrap.append(info,actions);row.append(wrap);p.append(row);
+ }
+ root.append(p);
 }
-$("modalForm").addEventListener("submit", async event => {
-  event.preventDefault();
-  if (!edit) return;
-  try { await edit(); } catch (e) { alert(e.message); }
+function download(name,content,mime){
+ const url=URL.createObjectURL(new Blob([content],{type:mime}));
+ const a=e("a");a.href=url;a.download=name;a.click();setTimeout(()=>URL.revokeObjectURL(url),1000);
+}
+function importValidation(data){
+ if(!data||typeof data!=="object"||data.format!=="BotStudio-v1"||
+ !data.commands||typeof data.commands!=="object"||!data.buttons||typeof data.buttons!=="object")
+ throw Error("Неверный JSON BotStudio");
+ const commands=data.commands,buttons=data.buttons;
+ if(Object.keys(commands).length>50)throw Error("Максимум 50 команд");
+ for(const [k,v] of Object.entries(commands)){
+  if(!/^[a-z][a-z0-9_]{0,31}$/.test(k)||typeof v!=="string"||!v||v.length>3000)
+  throw Error("Некорректная команда");
+ }
+ for(const [name,items] of Object.entries(buttons)){
+  if(!Object.hasOwn(commands,name)||!Array.isArray(items)||items.length>16)throw Error("Некорректные кнопки");
+  for(const item of items)if(!item||typeof item.title!=="string"||!item.title||item.title.length>45||
+   typeof item.reply!=="string"||!item.reply||item.reply.length>3000)throw Error("Некорректная кнопка");
+ }
+ return {commands,buttons};
+}
+function renderSettings(root,b){
+ const p=mkPanel("Проект и экспорт");
+ p.append(e("p","muted","JSON без токенов. Экспорт подходит для переноса конфигурации команд и кнопок."));
+ p.append(btn("↓ Скачать JSON",()=>download("botstudio-"+b.id+".json",
+ JSON.stringify({format:"BotStudio-v1",commands:b.commands,buttons:b.buttons},null,2),"application/json")));
+ const input=e("input");input.type="file";input.accept=".json,application/json";input.style.display="none";
+ input.onchange=async()=>{try{
+  const file=input.files[0];if(!file||file.size>150000)throw Error("Файл отсутствует или >150 КБ");
+  const obj=importValidation(JSON.parse(await file.text()));
+  if(!confirm("Заменить команды и кнопки?"))return;
+  b.commands=obj.commands;b.buttons=obj.buttons;await save();render();
+ }catch(ex){alert(ex.message)}finally{input.value=""}};
+ p.append(btn("↑ Импорт JSON",()=>input.click()),input);
+ const div=e("div","item");div.append(btn("🗑 Удалить проект",async()=>{
+  if(!confirm("Удалить проект "+b.name+"?"))return;
+  state.bots=state.bots.filter(x=>x.id!==b.id);selected=state.bots[0]?.id||"";
+  await save();render();
+ },"btn danger"));p.append(div);root.append(p);
+}
+$("addBot").onclick=()=>modal("Создать проект бота",[
+ {name:"name",label:"Название",value:"Мой бот",max:80},
+ {name:"username",label:"Username (необязательно)",max:64}
+],async v=>{
+ if(!v.name)throw Error("Название обязательно");
+ const id=String(Date.now())+Math.random().toString(36).slice(2,7);
+ state.bots.push({id,name:v.name,username:v.username,commands:{start:"Привет, {first_name}!"},buttons:{}});
+ selected=id;
 });
-$("closeModal").onclick = () => $("modal").close();
-function current() { return bots.find(b => b.id === active); }
-async function refresh() {
-  const data = await api("/bots");
-  bots = data.bots;
-  if (!bots.some(b => b.id === active)) active = bots[0]?.id || "";
-  render();
-}
-async function mutate(action) {
-  try {
-    await action();
-    await refresh();
-    notify("Изменения сохранены ✅", true);
-  } catch (error) { notify(error.message); }
-}
-function box(title) {
-  const result = el("div", "panel");
-  result.append(el("h2", "", title));
-  return result;
-}
-function render() {
-  const list = $("bots");
-  list.replaceChildren();
-  if (!bots.length) list.append(el("p", "muted", "Пока нет ботов."));
-  for (const b of bots) {
-    const node = button("", () => { active = b.id; tab = "commands"; render(); }, "bot" + (b.id === active ? " active" : ""));
-    const top = el("div", "username");
-    top.append(el("span", "dot" + (b.enabled ? " on" : "")), document.createTextNode("@" + b.username));
-    node.append(top, el("div", "muted mono", "ID " + b.id));
-    list.append(node);
-  }
-  const work = $("workspace");
-  work.replaceChildren();
-  const bot = current();
-  if (!bot) {
-    work.append(el("div", "panel empty", "Создай первого бота через BotFather и подключи токен."));
-    return;
-  }
-  const header = box("");
-  header.firstElementChild.remove();
-  const info = el("div", "row between");
-  const name = el("div");
-  name.append(el("h2", "", "@" + bot.username), el("div", "muted mono", "ID " + bot.id));
-  const toggle = button(bot.enabled ? "⏹ Остановить" : "▶ Запустить", () => mutate(() =>
-    api("/bots/" + bot.id + (bot.enabled ? "/stop" : "/start"), "POST")),
-  "btn " + (bot.enabled ? "danger" : "primary"));
-  info.append(name, toggle);
-  header.append(info);
-  const stats = el("p", "hint",
-    Object.keys(bot.commands).length + " команд · " +
-    Object.values(bot.buttons).reduce((sum, items) => sum + items.length, 0) + " кнопок");
-  header.append(stats);
-  if (bot.error) header.append(el("div", "banner", "Ошибка Telegram API: " + bot.error));
-  work.append(header);
-  const tabs = el("div", "tabs");
-  for (const [name, title] of [["commands", "⚡ Команды"], ["buttons", "🔘 Кнопки"], ["settings", "⚙️ Настройки"]]) {
-    tabs.append(button(title, () => { tab = name; render(); },
-      "btn" + (tab === name ? " active" : "")));
-  }
-  work.append(tabs);
-  if (tab === "commands") renderCommands(work, bot);
-  else if (tab === "buttons") renderButtons(work, bot);
-  else renderSettings(work, bot);
-}
-async function saveConfig(bot, commands, buttons) {
-  await api("/bots/" + bot.id, "PUT", {commands, buttons});
-  await refresh();
-  notify("Настройки бота обновлены ✅", true);
-}
-function renderCommands(root, bot) {
-  const panel = box("Команды");
-  panel.append(button("＋ Добавить команду", () => openModal("Новая команда", [
-    {key: "name", label: "Имя команды без /", placeholder: "help", max: 32},
-    {key: "reply", label: "Текст ответа", multi: true, max: 3000}
-  ], async v => {
-    const name = v.name.toLowerCase();
-    if (!/^[a-z][a-z0-9_]{0,31}$/.test(name)) throw new Error("Неверное имя команды");
-    if (!v.reply) throw new Error("Ответ пуст");
-    const commands = {...bot.commands, [name]: v.reply};
-    await saveConfig(bot, commands, bot.buttons);
-  }), "btn primary"));
-  for (const [name, reply] of Object.entries(bot.commands)) {
-    const node = el("div", "item");
-    const row = el("div", "row between");
-    const info = el("div", "grow");
-    info.append(el("div", "title", "/" + name), el("div", "preview", reply));
-    const controls = el("div", "row");
-    controls.append(button("✏️", () => openModal("Редактировать /" + name, [
-      {key: "reply", label: "Ответ", value: reply, multi: true, max: 3000}
-    ], async v => {
-      if (!v.reply) throw new Error("Ответ пуст");
-      await saveConfig(bot, {...bot.commands, [name]: v.reply}, bot.buttons);
-    }), "btn small"));
-    controls.append(button("✕", async () => {
-      if (!confirm("Удалить /" + name + "?")) return;
-      const commands = {...bot.commands}; delete commands[name];
-      const buttons = {...bot.buttons}; delete buttons[name];
-      await mutate(() => api("/bots/" + bot.id, "PUT", {commands, buttons}));
-    }, "btn danger small"));
-    row.append(info, controls); node.append(row); panel.append(node);
-  }
-  if (!Object.keys(bot.commands).length) panel.append(el("div", "empty", "Нет команд."));
-  root.append(panel);
-}
-function renderButtons(root, bot) {
-  const panel = box("Inline-кнопки");
-  const names = Object.keys(bot.commands);
-  if (!names.length) {
-    panel.append(el("p", "muted", "Сначала добавь команду."));
-    root.append(panel); return;
-  }
-  let chosen = window.__command;
-  if (!names.includes(chosen)) chosen = names[0];
-  window.__command = chosen;
-  const label = el("label", "", "Кнопки команды");
-  const selector = el("select");
-  selector.className = "btn";
-  selector.style.width = "100%";
-  for (const name of names) {
-    const option = el("option", "", "/" + name);
-    option.value = name;
-    selector.append(option);
-  }
-  selector.value = chosen;
-  selector.onchange = () => { window.__command = selector.value; render(); };
-  panel.append(label, selector, el("div", "", ""));
-  panel.append(button("＋ Новая кнопка", () => openModal("Добавить кнопку", [
-    {key: "title", label: "Текст кнопки", placeholder: "📚 Каталог", max: 45},
-    {key: "reply", label: "Ответ после нажатия", multi: true, max: 3000}
-  ], async v => {
-    if (!v.title || !v.reply) throw new Error("Заполни оба поля");
-    const buttons = JSON.parse(JSON.stringify(bot.buttons));
-    buttons[chosen] ||= [];
-    buttons[chosen].push({title: v.title, reply: v.reply});
-    await saveConfig(bot, bot.commands, buttons);
-  }), "btn primary"));
-  const buttons = bot.buttons[chosen] || [];
-  buttons.forEach((item, i) => {
-    const row = el("div", "item");
-    const wrap = el("div", "row between");
-    const info = el("div", "grow");
-    info.append(el("div", "title", item.title), el("div", "preview", item.reply));
-    const actions = el("div", "row");
-    actions.append(button("✏️", () => openModal("Редактировать кнопку", [
-      {key: "title", label: "Название", value: item.title, max: 45},
-      {key: "reply", label: "Ответ", value: item.reply, multi: true, max: 3000}
-    ], async v => {
-      if (!v.title || !v.reply) throw new Error("Заполни поля");
-      const updated = JSON.parse(JSON.stringify(bot.buttons));
-      updated[chosen][i] = {title: v.title, reply: v.reply};
-      await saveConfig(bot, bot.commands, updated);
-    }), "btn small"));
-    actions.append(button("✕", async () => {
-      if (!confirm("Удалить кнопку?")) return;
-      const updated = JSON.parse(JSON.stringify(bot.buttons));
-      updated[chosen].splice(i, 1);
-      await mutate(() => api("/bots/" + bot.id, "PUT", {commands: bot.commands, buttons: updated}));
-    }, "btn danger small"));
-    wrap.append(info, actions); row.append(wrap); panel.append(row);
-  });
-  if (!buttons.length) panel.append(el("div", "empty", "Кнопок пока нет."));
-  root.append(panel);
-}
-function renderSettings(root, bot) {
-  const panel = box("Настройки");
-  panel.append(el("p", "muted", "Бот: @" + bot.username + " · ID: " + bot.id));
-  panel.append(el("p", "hint", "Экспорт не содержит токена. Файл можно импортировать в другого бота."));
-  const tools = el("div", "row");
-  tools.append(button("↓ Экспорт JSON", () => {
-    const blob = new Blob([JSON.stringify({format: "BotStudio-v1", commands: bot.commands,
-      buttons: bot.buttons}, null, 2)], {type: "application/json"});
-    const link = document.createElement("a"); link.href = URL.createObjectURL(blob);
-    link.download = "botstudio-" + bot.id + ".json"; link.click();
-    setTimeout(() => URL.revokeObjectURL(link.href), 1000);
-  }));
-  const input = el("input"); input.type = "file"; input.accept = ".json,application/json";
-  input.classList.add("hidden");
-  input.onchange = async () => {
-    const file = input.files[0];
-    if (!file) return;
-    if (file.size > 150000) { notify("Файл слишком большой"); return; }
-    try {
-      const content = JSON.parse(await file.text());
-      if (content.format !== "BotStudio-v1") throw new Error("Неверный формат");
-      if (!confirm("Заменить команды и кнопки этого бота?")) return;
-      await saveConfig(bot, content.commands, content.buttons);
-    } catch (e) { notify(e.message); }
-    input.value = "";
-  };
-  tools.append(button("↑ Импорт JSON", () => input.click()), input);
-  panel.append(tools);
-  const danger = el("div", "item");
-  danger.append(el("p", "issue", "Удаление уберёт бота из менеджера, но не удалит его в @BotFather."));
-  danger.append(button("🗑 Удалить бота", () => {
-    if (!confirm("Удалить @" + bot.username + " из BotStudio?")) return;
-    if (!confirm("Подтверди окончательное удаление конфигурации")) return;
-    mutate(() => api("/bots/" + bot.id, "DELETE"));
-  }, "btn danger"));
-  panel.append(danger); root.append(panel);
-}
-$("backend").value = backend;
-$("loginForm").onsubmit = async ev => {
-  ev.preventDefault();
-  try {
-    backend = normalizeApi($("backend").value);
-  } catch(e) {
-    $("loginError").textContent = e.message; $("loginError").classList.remove("hidden");
-    return;
-  }
-
-  try {
-    const result = await api("/login", "POST", {password: $("pass").value});
-    sessionToken = result.session;
-    sessionStorage.setItem("bs_session", sessionToken);
-    sessionStorage.setItem("bs_api", backend);
-    $("pass").value = "";
-    $("loginError").classList.add("hidden");
-    appView(); await refresh();
-  } catch (e) {
-    $("loginError").textContent = e.message;
-    $("loginError").classList.remove("hidden");
-  }
+$("refresh").textContent="↓ Все JSON";
+$("refresh").onclick=()=>download("botstudio-all.json",
+ JSON.stringify({format:"BotStudio-projects-v1",bots:state.bots},null,2),"application/json");
+$("logout").textContent="🔒 Закрыть";
+$("logout").onclick=()=>{passphrase="";state={bots:[]};selected="";$("app").classList.add("hidden");$("login").classList.remove("hidden");$("pass").value="";};
+$("loginForm").onsubmit=async ev=>{
+ ev.preventDefault();const pw=$("pass").value,stored=localStorage.getItem(KEY);
+ if(pw.length<12){$("loginError").textContent="Пароль минимум 12 символов";$("loginError").classList.remove("hidden");return}
+ try{
+  if(stored)state=await unseal(stored,pw);
+  else state={bots:[]};
+  passphrase=pw;
+  if(!stored)await save();
+  $("loginError").classList.add("hidden");$("login").classList.add("hidden");$("app").classList.remove("hidden");
+  $("pass").value="";selected=state.bots[0]?.id||"";render();
+ }catch(err){$("loginError").textContent="Неверный пароль или повреждённые данные";$("loginError").classList.remove("hidden")}
 };
-$("addBot").onclick = () => openModal("Подключить Telegram-бота", [
-  {key: "token", label: "Токен из @BotFather", secret: true, max: 180,
-    placeholder: "123456789:AA..."}
-], async v => {
-  if (!/^\d{5,20}:[A-Za-z0-9_-]{20,}$/.test(v.token))
-    throw new Error("Некорректный токен");
-  const b = await api("/bots", "POST", {token: v.token});
-  active = b.id; await refresh(); notify("Бот добавлен. Нажми «Запустить».", true);
-});
-$("refresh").onclick = () => mutate(async () => {});
-$("logout").onclick = async () => {
-  try { await api("/logout", "POST"); } catch {}
-  sessionToken = ""; sessionStorage.removeItem("bs_session"); bots = []; loginView();
-};
-(async () => {
-  try {
-    const me = await api("/me");
-    if (!me.authenticated) throw new Error("Not authenticated");
-    appView(); await refresh();
-  } catch { loginView(); }
-})();
+$("pass").placeholder=localStorage.getItem(KEY)?"Введите пароль":"Придумайте пароль (от 12 символов)";
+document.querySelector("#login h1").textContent=localStorage.getItem(KEY)?"🔐 Войти в BotStudio":"🔐 Создать пароль";
