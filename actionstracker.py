@@ -20,7 +20,7 @@ class HardActionsTrackerMod(loader.Module):
     REPO_RE = re.compile(r"^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$")
     MAX_REPOS = 12
     MAX_SEEN = 100
-    VERSION = "1.4.0"
+    VERSION = "1.5.0"
 
     def __init__(self):
         self.config = loader.ModuleConfig(
@@ -230,6 +230,41 @@ class HardActionsTrackerMod(loader.Module):
             # Notification already delivered; sticker is optional.
             pass
 
+    async def _current_step(self, repository, run):
+        """GitHub REST: workflow jobs -> steps (step.status is in_progress/completed)."""
+        try:
+            data = await self._request(
+                "/repos/{}/actions/runs/{}/jobs?per_page=100".format(
+                    repository, int(run["id"])
+                )
+            )
+            jobs = data.get("jobs", []) if isinstance(data, dict) else []
+            if not jobs:
+                return "⏳ Jobs ещё не появились в GitHub API"
+            current = next((j for j in jobs if j.get("status") == "in_progress"), None)
+            if current is None:
+                current = next((j for j in jobs if j.get("status") in ("queued", "waiting", "pending")), None)
+            if current is None:
+                return "⏳ Jobs завершены, ожидается итог workflow"
+            name = self._esc((current.get("name") or "job")[:100])
+            steps = current.get("steps") or []
+            total = len(steps)
+            step = next((x for x in steps if x.get("status") == "in_progress"), None)
+            if step is None:
+                step = next((x for x in steps if x.get("status") in ("queued", "pending")), None)
+            done = len([x for x in steps if x.get("status") == "completed"])
+            if step:
+                label = self._esc((step.get("name") or "шаг")[:120])
+                number = step.get("number") or "?"
+                return "🔧 Job: <b>{}</b>\n📍 Шаг {}/{}: <b>{}</b>\n✅ Завершено шагов: {}".format(
+                    name, number, total or "?", label, done
+                )
+            return "🔧 Job: <b>{}</b>\n⏳ Ожидаем текущий шаг ({} из {} завершено)".format(
+                name, done, total or "?"
+            )
+        except Exception as exc:
+            return "⚠️ Шаг временно недоступен: {}".format(self._esc(str(exc)[:110]))
+
     def _progress_text(self, repository, run, phase=0):
         dots = "." * (phase % 3 + 1)
         url = run.get("html_url") or "https://github.com/{}/actions".format(repository)
@@ -239,11 +274,13 @@ class HardActionsTrackerMod(loader.Module):
             "⚙️ {}\n"
             "🌿 <code>{}</code>\n"
             "⏳ Статус: <b>{}</b>\n"
+            "{}\n"
             "🔗 <a href=\"{}\">Открыть Actions</a>"
         ).format(
             dots, self._esc(repository), self._esc(run.get("name") or "Workflow"),
             self._esc(run.get("head_branch") or "?"),
             self._esc(run.get("status") or "queued"),
+            run.get("_step_info", "⏳ Получаю информацию о шагах..."),
             self._esc(url),
         )
 
@@ -277,13 +314,19 @@ class HardActionsTrackerMod(loader.Module):
         key = self._run_key(run)
         active = current.setdefault("active", {})
         if key in active:
-            active[key]["run"] = self._compact_run(run)
+            info = active[key]
+            compact = self._compact_run(run)
+            compact["_step_info"] = await self._current_step(repository, run)
+            info["run"] = compact
+            self._save_repos(repositories)
             return
+        compact = self._compact_run(run)
+        compact["_step_info"] = await self._current_step(repository, run)
         sent = await self._client.send_message(
-            "me", self._progress_text(repository, run), parse_mode="html",
+            "me", self._progress_text(repository, compact), parse_mode="html",
             link_preview=False
         )
-        active[key] = {"message_id": sent.id, "run": self._compact_run(run)}
+        active[key] = {"message_id": sent.id, "run": compact}
         self._save_repos(repositories)
 
     @staticmethod
@@ -449,7 +492,7 @@ class HardActionsTrackerMod(loader.Module):
         args = raw.split()
         cmd = args[0].lower() if args else "list"
         known = ("add", "remove", "del", "list", "status", "check", "ping",
-                 "sticker", "test", "help", "?", "version")
+                 "sticker", "test", "help", "?", "version", "step", "progress")
         # A pasted GitHub URL is an 'add' command, whether on one line or many.
         if cmd not in known:
             if re.search(r"github\.com/", raw, flags=re.I):
@@ -470,7 +513,7 @@ class HardActionsTrackerMod(loader.Module):
             if cmd in ("help", "?"):
                 await utils.answer(
                     message,
-                    "📡 <b>ActionsTracker v1.4.0</b>\n\n"
+                    "📡 <b>ActionsTracker v1.5.0</b>\n\n"
                     "<code>.gact https://github.com/owner/repo/actions</code> — URL напрямую\n"
                     "<code>.gact add https://github.com/owner/repo</code> — тоже работает\n"
                     "Или ответь <code>.gact</code> на сообщение со ссылкой.\n"
@@ -478,6 +521,7 @@ class HardActionsTrackerMod(loader.Module):
                     "<code>.gact list</code> — репозитории\n"
                     "<code>.gact status</code> — состояние и ошибки\n"
                     "<code>.gact check</code> — проверить сейчас\n"
+                    "<code>.gact step</code> — текущий job и шаг сборки\n"
                     "<code>.gact sticker</code> — ответом на стикер выбрать победный стикер\n"
                     "<code>.gact sticker off</code> — без стикера\n"
                     "<code>.gact test success</code> — тестовое уведомление и стикер\n"
@@ -558,6 +602,30 @@ class HardActionsTrackerMod(loader.Module):
                 await utils.answer(
                     message, "✅ Отправил тест в Избранное (ID {}).".format(saved.id)
                 )
+                return
+            if cmd in ("step", "progress"):
+                repos = self._repos()
+                if not repos:
+                    raise ValueError("Добавь репозиторий командой .gact add URL")
+                selected = self._repo_key(" ".join(args[1:])) if len(args) > 1 else None
+                if selected and selected not in repos:
+                    raise ValueError("Этот репозиторий не отслеживается.")
+                names = [selected] if selected else list(repos)
+                lines = ["🔎 <b>Текущие шаги GitHub Actions</b>"]
+                for name in names:
+                    runs = await self._runs(name)
+                    active_runs = [x for x in runs if x.get("status") != "completed"]
+                    if not active_runs:
+                        lines.append("\n📦 <code>{}</code>: сейчас активных сборок нет".format(
+                            self._esc(name)
+                        ))
+                        continue
+                    run = active_runs[0]
+                    step = await self._current_step(name, run)
+                    lines.append("\n📦 <code>{}</code>\n⚙️ {}\n{}".format(
+                        self._esc(name), self._esc(run.get("name") or "Workflow"), step
+                    ))
+                await utils.answer(message, "\n".join(lines)[:3900])
                 return
             if cmd == "check":
                 await utils.answer(message, "🔄 Проверяю GitHub Actions...")
