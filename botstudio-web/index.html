@@ -35,7 +35,7 @@ dialog::backdrop{background:#02040dbb}.pre{white-space:pre-wrap;word-break:break
 <div id="login" class="login panel hidden">
 <div class="brand">HARDST1LY LABS</div><h1>🤖 BotStudio Web</h1>
 <p>Полноценная веб-панель. Вход по паролю администратора.</p>
-<form id="loginForm"><label for="pass">Пароль</label><input id="pass" type="password" autocomplete="current-password" required>
+<form id="loginForm"><label for="backend">HTTPS-адрес API-сервера</label><input id="backend" type="url" inputmode="url" placeholder="https://api.example.com" autocomplete="url" required><p class="hint">GitHub Pages показывает сайт, а этот API управляет ботами на твоём сервере.</p><label for="pass">Пароль</label><input id="pass" type="password" autocomplete="current-password" required>
 <button class="btn primary" type="submit" style="width:100%;margin-top:15px">Войти →</button></form>
 <div id="loginError" class="banner hidden"></div>
 </div>
@@ -52,5 +52,5 @@ dialog::backdrop{background:#02040dbb}.pre{white-space:pre-wrap;word-break:break
 <div class="foot">BotStudio Web · Автор @hardst1ly · Данные хранятся на твоём сервере.</div>
 </div>
 <dialog id="modal"><form id="modalForm"><h2 id="modalTitle">Редактор</h2><div id="fields"></div><div class="row" style="margin-top:20px"><button type="submit" class="btn primary grow">Сохранить</button><button type="button" id="closeModal" class="btn">Отмена</button></div></form></dialog>
-<script src="/app.js"></script>
+<script src="./app.js"></script>
 </body></html>
