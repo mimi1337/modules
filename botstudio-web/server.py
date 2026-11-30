@@ -24,6 +24,10 @@ PASSWORD = os.getenv("BOTSTUDIO_PASSWORD", "")
 HOST = os.getenv("BOTSTUDIO_HOST", "127.0.0.1")
 PORT = int(os.getenv("BOTSTUDIO_PORT", "8765"))
 SECURE_COOKIE = os.getenv("BOTSTUDIO_SECURE_COOKIE", "0") == "1"
+PAGES_ORIGIN = "https://mimi1337.github.io"
+ALLOWED_ORIGIN = os.getenv("BOTSTUDIO_ALLOWED_ORIGIN", PAGES_ORIGIN).rstrip("/")
+if not ALLOWED_ORIGIN.startswith("https://"):
+    raise SystemExit("BOTSTUDIO_ALLOWED_ORIGIN must be an HTTPS origin.")
 BOT_TOKEN_RE = re.compile(r"^\d{5,20}:[A-Za-z0-9_-]{20,}$")
 COMMAND_RE = re.compile(r"^[a-z][a-z0-9_]{0,31}$")
 MAX_BOTS = 10
@@ -252,31 +256,39 @@ def http_error(message, status=400):
 
 @web.middleware
 async def security(request, handler):
-    if request.path.startswith("/api/") and request.path not in ("/api/login", "/api/me"):
-        nonce = studio.validate_session(request.cookies.get("bs_session"))
-        if not nonce:
-            return http_error("Требуется вход", 401)
-        if request.method not in ("GET", "HEAD"):
-            if not hmac.compare_digest(request.headers.get("X-CSRF", ""), studio.sign("csrf:" + nonce)):
-                return http_error("Ошибка CSRF", 403)
-            origin = request.headers.get("Origin")
-            # A same-origin fetch normally sends an Origin on mutations; reverse
-            # proxies must forward Host/X-Forwarded-Proto correctly.
-            if origin:
-                expected = ("https" if SECURE_COOKIE else request.scheme) + "://" + request.host
-                if origin != expected:
-                    return http_error("Некорректный Origin", 403)
-    result = await handler(request)
-    if isinstance(result, web.StreamResponse):
-        result.headers["X-Content-Type-Options"] = "nosniff"
-        result.headers["Referrer-Policy"] = "no-referrer"
-        result.headers["X-Frame-Options"] = "DENY"
-        result.headers["Cache-Control"] = "no-store"
-        result.headers["Content-Security-Policy"] = (
+    origin = request.headers.get("Origin", "")
+    cors = origin == ALLOWED_ORIGIN
+    if request.method == "OPTIONS" and request.path.startswith("/api/"):
+        response = web.Response(status=204) if cors else http_error("Origin not allowed", 403)
+    else:
+        if request.path.startswith("/api/"):
+            if origin and not cors:
+                return http_error("Origin not allowed", 403)
+            if request.path not in ("/api/login", "/api/me"):
+                token = request.headers.get("Authorization", "")
+                if not token.startswith("Bearer ") or not studio.validate_session(token[7:]):
+                    response = http_error("Требуется вход", 401)
+                else:
+                    response = await handler(request)
+            else:
+                response = await handler(request)
+        else:
+            response = await handler(request)
+    if isinstance(response, web.StreamResponse):
+        response.headers["X-Content-Type-Options"] = "nosniff"
+        response.headers["Referrer-Policy"] = "no-referrer"
+        response.headers["X-Frame-Options"] = "DENY"
+        response.headers["Cache-Control"] = "no-store"
+        if cors:
+            response.headers["Access-Control-Allow-Origin"] = ALLOWED_ORIGIN
+            response.headers["Access-Control-Allow-Methods"] = "GET, POST, PUT, DELETE, OPTIONS"
+            response.headers["Access-Control-Allow-Headers"] = "Authorization, Content-Type"
+            response.headers["Vary"] = "Origin"
+        response.headers["Content-Security-Policy"] = (
             "default-src 'self'; style-src 'self' 'unsafe-inline'; "
             "script-src 'self'; connect-src 'self'; img-src 'self'; frame-ancestors 'none'"
         )
-    return result
+    return response
 
 
 async def index(request):
@@ -306,25 +318,19 @@ async def login(request):
         return http_error("Неверный пароль", 401)
     studio.attempts.pop(ip, None)
     session, nonce = studio.new_session()
-    response = web.json_response({"ok": True, "csrf": studio.sign("csrf:" + nonce)})
-    response.set_cookie(
-        "bs_session", session, httponly=True, secure=SECURE_COOKIE,
-        samesite="Strict", max_age=43200, path="/"
-    )
-    return response
+    return web.json_response({"ok": True, "session": session})
+
 
 
 async def me(request):
-    nonce = studio.validate_session(request.cookies.get("bs_session"))
-    if not nonce:
+    bearer = request.headers.get("Authorization", "")
+    if not bearer.startswith("Bearer ") or not studio.validate_session(bearer[7:]):
         return web.json_response({"authenticated": False}, status=401)
-    return web.json_response({"authenticated": True, "csrf": studio.sign("csrf:" + nonce)})
+    return web.json_response({"authenticated": True})
 
 
 async def logout(request):
-    response = web.json_response({"ok": True})
-    response.del_cookie("bs_session")
-    return response
+    return web.json_response({"ok": True})
 
 
 async def list_bots(request):
