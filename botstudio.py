@@ -280,14 +280,47 @@ class BotStudioMod(loader.Module):
 
     @loader.owner
     async def bscmd(self, message):
-        """Панель конструктора."""
+        """Открыть Mini App через личный чат с управляемым ботом (без inline.form)."""
         bots = self.bots()
-        desc = "🤖 <b>BotStudio</b>\nБотов: {}. Создать: <code>.bsadd TOKEN</code>".format(len(bots))
+        if not bots:
+            await utils.answer(
+                message,
+                "🤖 <b>BotStudio</b>\\n"
+                "Ботов пока нет. Добавь первого: <code>.bsadd TOKEN</code> "
+                "в Избранном, затем запусти его: <code>.bsstart ID</code>."
+            )
+            return
+        args = utils.get_args_raw(message).strip()
+        if args and args not in bots:
+            await utils.answer(message, "❌ Неизвестный ID. Список: <code>.bslist</code>")
+            return
+        chosen = args or next((k for k, v in bots.items() if v.get("enabled")), next(iter(bots)))
+        transport = next((k for k, v in bots.items() if v.get("enabled")), None)
+        if transport is None:
+            await utils.answer(
+                message,
+                "⚠️ Все боты выключены. Включи одного: "
+                "<code>.bsstart {}</code>, затем <code>.bs</code>.".format(chosen)
+            )
+            return
+        if not self.active:
+            await utils.answer(message, "❌ BotStudio ещё не запущен. Перезагрузи модуль.")
+            return
         try:
-            await self.inline.form(text=desc, message=message, reply_markup=self.panel_buttons(),
-                                   ttl=300, force_me=True)
-        except Exception:
-            await utils.answer(message, desc + "\n" + self.helptext())
+            await self.send_panel(transport, chosen, self.owner_id)
+            await utils.answer(
+                message,
+                "✅ Панель отправлена в ЛС от <b>@{}</b>.\\n"
+                "Открой этого бота в Telegram и нажми кнопку "
+                "<b>«🛠 Открыть BotStudio»</b>.\\n"
+                "Если диалог пуст, сначала нажми /start у бота.".format(
+                    self.esc(bots[transport]["username"])
+                )
+            )
+        except Exception as exc:
+            await utils.answer(
+                message, "❌ Не удалось отправить панель: " + self.esc(str(exc)[:180])
+            )
 
     @loader.owner
     async def bshelpcmd(self, message):
