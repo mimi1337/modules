@@ -20,6 +20,7 @@ class HardActionsTrackerMod(loader.Module):
     REPO_RE = re.compile(r"^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$")
     MAX_REPOS = 12
     MAX_SEEN = 100
+    VERSION = "1.2.1"
 
     def __init__(self):
         self.config = loader.ModuleConfig(
@@ -332,17 +333,28 @@ class HardActionsTrackerMod(loader.Module):
     async def gactcmd(self, message):
         """add/remove/list/check/status/sticker/test — управление GitHub Actions Tracker."""
         raw = utils.get_args_raw(message).strip()
+        # Telegram may put the URL on a new line or in a replied-to message.
         args = raw.split()
+        if not args:
+            reply = await message.get_reply_message()
+            reply_text = (getattr(reply, "raw_text", "") or "").strip() if reply else ""
+            if reply_text.startswith(("https://github.com/", "https://www.github.com/")):
+                args = ["add", reply_text.split()[0]]
         cmd = args[0].lower() if args else "list"
-        if cmd.startswith("https://github.com/") or cmd.startswith("https://www.github.com/"):
+        if cmd.startswith(("https://github.com/", "https://www.github.com/")):
             args.insert(0, "add")
             cmd = "add"
         try:
+            if cmd == "version":
+                await utils.answer(message, "✅ ActionsTracker v{}".format(self.VERSION))
+                return
             if cmd in ("help", "?"):
                 await utils.answer(
                     message,
-                    "📡 <b>ActionsTracker</b>\n\n"
-                    "<code>.gact add https://github.com/owner/repo</code> — следить за сборками\n"
+                    "📡 <b>ActionsTracker v1.2.1</b>\n\n"
+                    "<code>.gact https://github.com/owner/repo/actions</code> — URL напрямую\n"
+                    "<code>.gact add https://github.com/owner/repo</code> — тоже работает\n"
+                    "Или ответь <code>.gact</code> на сообщение со ссылкой.\n"
                     "<code>.gact remove owner/repo</code> — перестать следить\n"
                     "<code>.gact list</code> — репозитории\n"
                     "<code>.gact status</code> — состояние и ошибки\n"
@@ -391,7 +403,7 @@ class HardActionsTrackerMod(loader.Module):
                 return
             if cmd in ("list", "status"):
                 repos = self._repos()
-                lines = ["📡 <b>GitHub Actions Tracker</b>", ""]
+                lines = ["📡 <b>GitHub Actions Tracker v{}</b>".format(self.VERSION), ""]
                 if not repos:
                     lines.append("Пока пусто. Добавь: <code>.gact add https://github.com/owner/repo</code>")
                 for repo, state in repos.items():
