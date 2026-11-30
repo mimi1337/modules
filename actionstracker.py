@@ -481,7 +481,8 @@ class HardActionsTrackerMod(loader.Module):
                     "<code>.gact sticker</code> — ответом на стикер выбрать победный стикер\n"
                     "<code>.gact sticker off</code> — без стикера\n"
                     "<code>.gact test success</code> — тестовое уведомление и стикер\n"
-                    "<code>.gact test failure</code> — тестовая ошибка\n\n"
+                    "<code>.gact test failure</code> — тестовая ошибка\n"
+                    "<code>.gact ping</code> — тест доставки в Избранное\n\n"
                     "⚙️ Токен (если нужен): <code>.config ActionsTracker</code>.\n"
                     "Уведомления приходят в Избранное при завершении новых сборок."
                 )
