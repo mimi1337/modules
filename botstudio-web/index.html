@@ -34,22 +34,22 @@ dialog::backdrop{background:#02040dbb}.pre{white-space:pre-wrap;word-break:break
 <body>
 <div id="login" class="login panel hidden">
 <div class="brand">HARDST1LY LABS</div><h1>🤖 BotStudio Web</h1>
-<p>Полноценная веб-панель. Вход по паролю администратора.</p>
-<form id="loginForm"><label for="backend">HTTPS-адрес API-сервера</label><input id="backend" type="url" inputmode="url" placeholder="https://api.example.com" autocomplete="url" required><p class="hint">GitHub Pages показывает сайт, а этот API управляет ботами на твоём сервере.</p><label for="pass">Пароль</label><input id="pass" type="password" autocomplete="current-password" required>
+<p>Конструктор ботов без сервера. Проекты шифруются паролем и сохраняются только в этом браузере.</p>
+<form id="loginForm"><label for="pass">Пароль для локальных проектов (минимум 12 символов)</label><input id="pass" type="password" autocomplete="current-password" required>
 <button class="btn primary" type="submit" style="width:100%;margin-top:15px">Войти →</button></form>
 <div id="loginError" class="banner hidden"></div>
 </div>
 <div id="app" class="shell hidden">
-<header class="top"><div><div class="brand">HARDST1LY LABS · SELF-HOSTED</div><h1>🤖 BotStudio</h1><div class="muted">Управление Telegram-ботами</div></div>
+<header class="top"><div><div class="brand">HARDST1LY LABS · SELF-HOSTED</div><h1>🤖 BotStudio</h1><div class="muted">Конструктор команд и кнопок · GitHub Pages</div></div>
 <div class="row"><button id="refresh" class="btn small">↻ Обновить</button><button id="logout" class="btn small danger">Выйти</button></div></header>
 <div id="notice" class="banner hidden"></div>
 <div class="grid"><aside class="panel">
 <div class="row between"><h2>Мои боты</h2><button id="addBot" class="btn small primary">＋ Добавить</button></div>
 <div id="bots"></div>
-<p class="hint">Токены не отображаются в браузере после подключения.</p>
+<p class="hint">Токены здесь не нужны. Проекты остаются только в этом браузере.</p>
 </aside>
 <section id="workspace"><div class="panel empty">Выбери бота или добавь нового ✨</div></section></div>
-<div class="foot">BotStudio Web · Автор @hardst1ly · Данные хранятся на твоём сервере.</div>
+<div class="foot">BotStudio Web · Автор @hardst1ly · Данные шифруются в браузере. Для настоящего запуска ботов нужен хостинг.</div>
 </div>
 <dialog id="modal"><form id="modalForm"><h2 id="modalTitle">Редактор</h2><div id="fields"></div><div class="row" style="margin-top:20px"><button type="submit" class="btn primary grow">Сохранить</button><button type="button" id="closeModal" class="btn">Отмена</button></div></form></dialog>
 <script src="./app.js"></script>
