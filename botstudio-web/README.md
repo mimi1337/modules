@@ -1,57 +1,28 @@
-# BotStudio Web — GitHub Pages + API
+# BotStudio · GitHub Pages
 
-**Веб-интерфейс (GitHub Pages):** https://mimi1337.github.io/modules/botstudio-web/
+Автор: @hardst1ly
 
-Автор: @hardst1ly. Это обычный веб-сайт, не Telegram Mini App и не Hikka-модуль.
+Сайт: https://mimi1337.github.io/modules/botstudio-web/
 
-## Как устроено
+## Без сервера
 
-GitHub Pages раздаёт только HTML, CSS и JavaScript. Для запуска/остановки Telegram-ботов, безопасного хранения токенов и работы Telegram Bot API нужен сервер Python (API).
+- Работает прямо на GitHub Pages. Домен, VPS и API не нужны.
+- При первом входе задай пароль длиной от 12 символов.
+- Команды и кнопки сохраняются зашифрованными (WebCrypto AES-GCM, PBKDF2-SHA256) в localStorage текущего браузера.
+- Экспорт/импорт JSON: формат BotStudio-v1 для команд и кнопок.
+- Пароль не хранится в репозитории и не отправляется на сервер.
 
-### 1. Включить GitHub Pages
+## Важные ограничения
 
-Repo `mimi1337/modules` → Settings → Pages → Deploy from a branch → `main` / `(root)`. После успешной публикации зайди на https://mimi1337.github.io/modules/botstudio-web/
+GitHub Pages — статический хостинг. Этот редактор НЕ запускает Telegram-ботов, не обрабатывает сообщения и не поддерживает их онлайн. Пароль шифрует локальные проекты, но не скрывает исходники публичного сайта.
 
-### 2. Запустить API на Ubuntu VPS
+Очистка данных браузера удалит проекты; скачивай JSON-резервные копии. Забытый пароль восстановить нельзя.
 
-```bash
-git clone https://github.com/mimi1337/modules.git
-cd modules/botstudio-web
-python3 -m venv .venv
-.venv/bin/pip install -r requirements.txt
-export BOTSTUDIO_PASSWORD='УКАЖИ_ДЛИННЫЙ_СЛУЧАЙНЫЙ_ПАРОЛЬ'
-export BOTSTUDIO_HOST='127.0.0.1'
-export BOTSTUDIO_PORT='8765'
-export BOTSTUDIO_ALLOWED_ORIGIN='https://mimi1337.github.io'
-.venv/bin/python server.py
-```
+## Публикация
 
-Для постоянной работы используй systemd и закрытый EnvironmentFile (chmod 600); не оставляй процесс в SSH-терминале.
+GitHub: mimi1337/modules → Settings → Pages → Deploy from branch → main / (root).
+Адрес: https://mimi1337.github.io/modules/botstudio-web/
 
-### 3. Домен и HTTPS для API
+## Опциональный сервер
 
-GitHub Pages работает через HTTPS и браузер **не разрешит** обращаться к HTTP API. Нужен HTTPS-адрес API на VPS (например `https://api.example.com`) с DNS-записью на IP сервера.
-
-Caddyfile:
-
-```caddyfile
-api.example.com {
-    reverse_proxy 127.0.0.1:8765
-}
-```
-
-Для Caddy открой порты 80/443, выполни `sudo systemctl reload caddy` и проверь сертификат. **Не открывай 8765 наружу.** В веб-панели вставь `https://api.example.com` в поле API и войди с `BOTSTUDIO_PASSWORD`.
-
-API ограничивает CORS на `BOTSTUDIO_ALLOWED_ORIGIN`, использует подписанные Bearer-сессии и не отправляет Telegram-токены в браузер.
-
-### Перенос ботов из Hikka
-
-Это отдельный проект. Экспортируй настройки старой Hikka командой `.bsexport ID`, затем импортируй JSON через новую веб-панель. Переподключи токен от BotFather. **Останови старый Hikka polling** до запуска бота через новую панель, иначе будет конфликт Telegram `getUpdates`.
-
-### Безопасность
-
-Токены лежат в `data/bots.json` на VPS, права `0600`. Папка `data/` добавлена в `.gitignore`. Пароль необходимо хранить вне GitHub. Не передавай токены и пароль в публичных сообщениях. Сеанс браузера хранится в `sessionStorage` и истекает через 12 часов.
-
-## API
-
-`POST /api/login`, `GET /api/me`, `POST /api/logout`, `GET/POST /api/bots`, `PUT/DELETE /api/bots/{id}`, `POST /api/bots/{id}/start`, `POST /api/bots/{id}/stop`.
+В папке есть отдельный server.py для самостоятельного хостинга Telegram-ботов. Текущая статическая веб-панель с ним не связана. Для работы редактора сервер не нужен.
