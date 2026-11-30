@@ -20,7 +20,7 @@ class HardActionsTrackerMod(loader.Module):
     REPO_RE = re.compile(r"^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$")
     MAX_REPOS = 12
     MAX_SEEN = 100
-    VERSION = "1.2.1"
+    VERSION = "1.3.0"
 
     def __init__(self):
         self.config = loader.ModuleConfig(
@@ -63,25 +63,24 @@ class HardActionsTrackerMod(loader.Module):
 
     @staticmethod
     def _repo_key(value):
-        """Accept owner/repo or a GitHub repository / Actions / workflow / run URL."""
-        value = value.strip()
-        if value.startswith(("https://", "http://")):
-            parsed = urlparse(value)
-            if parsed.scheme != "https" or parsed.hostname not in ("github.com", "www.github.com"):
-                raise ValueError("Нужна ссылка https://github.com/owner/repo")
-            if parsed.username or parsed.password or parsed.port:
-                raise ValueError("Некорректная GitHub-ссылка.")
-            parts = parsed.path.strip("/").split("/")
-            if len(parts) < 2:
-                raise ValueError("Ссылка должна вести на репозиторий или GitHub Actions.")
-            name = "/".join(parts[:2])
+        """Extract owner/repo from GitHub repo, workflow, run URL, or pasted Markdown."""
+        value = str(value or "").strip()
+        # Accept even fenced code blocks, Markdown links, line breaks and BOM.
+        match = re.search(
+            r"(?:https?://)?(?:www\\.)?github\\.com/([A-Za-z0-9_.-]+)/([A-Za-z0-9_.-]+)",
+            value, flags=re.I
+        )
+        if match:
+            value = match.group(1) + "/" + match.group(2)
         else:
-            name = value.strip("/")
-        if name.endswith(".git"):
-            name = name[:-4]
-        if not HardActionsTrackerMod.REPO_RE.fullmatch(name):
-            raise ValueError("Нужна ссылка https://github.com/owner/repo")
-        return name
+            value = value.strip(" \\t\\n\\r\\x60<>[]()")
+        if value.endswith(".git"):
+            value = value[:-4]
+        if not HardActionsTrackerMod.REPO_RE.fullmatch(value):
+            raise ValueError(
+                "Ссылка не распознана. Пример: https://github.com/mimi1337/freshGram-new/actions"
+            )
+        return value
 
     async def client_ready(self):
         self._stopping = False
@@ -332,18 +331,28 @@ class HardActionsTrackerMod(loader.Module):
     @loader.owner
     async def gactcmd(self, message):
         """add/remove/list/check/status/sticker/test — управление GitHub Actions Tracker."""
-        raw = utils.get_args_raw(message).strip()
-        # Telegram may put the URL on a new line or in a replied-to message.
+        # Read raw Telegram text, not get_args_raw: Hikka may return only one line.
+        full = (getattr(message, "raw_text", None) or getattr(message, "message", "") or "")
+        raw = re.sub(r"^\\s*[./!]gact(?:@\\w+)?\\b", "", full, count=1, flags=re.I).strip()
+        if raw == full.strip():
+            raw = utils.get_args_raw(message).strip()
         args = raw.split()
-        if not args:
-            reply = await message.get_reply_message()
-            reply_text = (getattr(reply, "raw_text", "") or "").strip() if reply else ""
-            if reply_text.startswith(("https://github.com/", "https://www.github.com/")):
-                args = ["add", reply_text.split()[0]]
         cmd = args[0].lower() if args else "list"
-        if cmd.startswith(("https://github.com/", "https://www.github.com/")):
-            args.insert(0, "add")
-            cmd = "add"
+        known = ("add", "remove", "del", "list", "status", "check",
+                 "sticker", "test", "help", "?", "version")
+        # A pasted GitHub URL is an 'add' command, whether on one line or many.
+        if cmd not in known:
+            if re.search(r"github\\.com/", raw, flags=re.I):
+                args = ["add", raw]
+                cmd = "add"
+        elif cmd == "add" and len(args) >= 2:
+            args = ["add", raw[len(args[0]):].strip()]
+        if cmd == "list" and not args:
+            reply = await message.get_reply_message()
+            reply_text = getattr(reply, "raw_text", "") or "" if reply else ""
+            if re.search(r"github\\.com/", reply_text, flags=re.I):
+                args = ["add", reply_text]
+                cmd = "add"
         try:
             if cmd == "version":
                 await utils.answer(message, "✅ ActionsTracker v{}".format(self.VERSION))
@@ -351,7 +360,7 @@ class HardActionsTrackerMod(loader.Module):
             if cmd in ("help", "?"):
                 await utils.answer(
                     message,
-                    "📡 <b>ActionsTracker v1.2.1</b>\n\n"
+                    "📡 <b>ActionsTracker v1.3.0</b>\n\n"
                     "<code>.gact https://github.com/owner/repo/actions</code> — URL напрямую\n"
                     "<code>.gact add https://github.com/owner/repo</code> — тоже работает\n"
                     "Или ответь <code>.gact</code> на сообщение со ссылкой.\n"
@@ -369,7 +378,7 @@ class HardActionsTrackerMod(loader.Module):
                 return
             if cmd == "add":
                 if len(args) != 2:
-                    raise ValueError("Пример: .gact add https://github.com/mimi1337/freshGram-new")
+                    raise ValueError("Пример: .gact https://github.com/mimi1337/freshGram-new/actions")
                 name = self._repo_key(args[1])
                 async with self._poll_lock:
                     repos = self._repos()
