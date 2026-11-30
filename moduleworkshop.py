@@ -280,7 +280,9 @@ class HardModuleWorkshopMod(loader.Module):
                 if not self._commit(p, source, "edit"):
                     await utils.answer(message, "ℹ️ Код не изменился.")
                     return
-                self._save(self._projects())
+                projects = self._projects()
+                projects[name] = p
+                self._save(projects)
                 await utils.answer(message, "✅ <code>{}</code> · версия {} · SHA <code>{}</code>\n"
                                    "Команд: {}".format(
                                        self._escape(name), p["version"], info["digest"],
@@ -369,7 +371,9 @@ class HardModuleWorkshopMod(loader.Module):
                 if not self._commit(p, source, "restore v" + params[1]):
                     await utils.answer(message, "ℹ️ Это уже текущая версия.")
                     return
-                self._save(self._projects())
+                projects = self._projects()
+                projects[params[0]] = p
+                self._save(projects)
                 await utils.answer(message, "✅ Восстановлена v{} → создана новая v{}".format(
                     params[1], p["version"]
                 ))
