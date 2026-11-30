@@ -1,0 +1,519 @@
+# meta developer: @hardst1ly
+# requires: aiohttp
+"""BotStudio — создание и управление Telegram-ботами из Hikka."""
+import asyncio
+import html
+import json
+import logging
+import re
+from io import BytesIO
+
+import aiohttp
+from .. import loader, utils
+
+LOG = logging.getLogger(__name__)
+CMD = re.compile(r"^[a-zA-Z][a-zA-Z0-9_]{0,31}$")
+TOKEN = re.compile(r"^\d{5,20}:[A-Za-z0-9_-]{20,}$")
+
+
+@loader.tds
+class BotStudioMod(loader.Module):
+    """No-code конструктор Telegram-ботов с кнопками."""
+
+    strings = {"name": "BotStudio"}
+
+    def __init__(self):
+        self.tasks = {}
+        self.sessions = {}
+        self.offsets = {}
+        self.errors = {}
+        self.active = False
+
+    def bots(self):
+        return self.get("bots", {}) or {}
+
+    def save(self, data):
+        self.set("bots", data)
+
+    @staticmethod
+    def esc(value):
+        return html.escape(str(value))
+
+    async def client_ready(self):
+        self.active = True
+        for ident, bot in self.bots().items():
+            if bot.get("enabled"):
+                self.start(ident)
+
+    async def on_unload(self):
+        self.active = False
+        for task in self.tasks.values():
+            task.cancel()
+        if self.tasks:
+            await asyncio.gather(*self.tasks.values(), return_exceptions=True)
+        for session in self.sessions.values():
+            if not session.closed:
+                await session.close()
+        self.tasks.clear()
+        self.sessions.clear()
+
+    def getbot(self, ident):
+        bot = self.bots().get(ident)
+        if not bot:
+            raise ValueError("Неизвестный ID бота. Посмотри .bslist")
+        return bot
+
+    def start(self, ident):
+        task = self.tasks.get(ident)
+        if self.active and (task is None or task.done()):
+            self.tasks[ident] = asyncio.create_task(self.poll(ident))
+
+    async def stop(self, ident):
+        task = self.tasks.pop(ident, None)
+        if task:
+            task.cancel()
+            await asyncio.gather(task, return_exceptions=True)
+        session = self.sessions.pop(ident, None)
+        if session and not session.closed:
+            await session.close()
+
+    async def api(self, ident, method, payload=None):
+        bot = self.getbot(ident)
+        session = self.sessions.get(ident)
+        if session is None or session.closed:
+            session = aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=45))
+            self.sessions[ident] = session
+        token = bot["token"]
+        async with session.post("https://api.telegram.org/bot" + token + "/" + method,
+                                json=payload or {}) as response:
+            try:
+                body = await response.json(content_type=None)
+            except Exception:
+                raise RuntimeError("Telegram API: invalid response")
+            if not body.get("ok"):
+                error = str(body.get("description", "unknown error")).replace(token, "[REDACTED]")
+                raise RuntimeError(error[:160])
+            return body["result"]
+
+    @staticmethod
+    def render(text, user):
+        first = str(user.get("first_name") or "друг")
+        username = str(user.get("username") or "")
+        return (text.replace("{first_name}", first)
+                    .replace("{username}", username)
+                    .replace("{user}", "@" + username if username else first)
+                    .replace("{id}", str(user.get("id", ""))))
+
+    def keyboard(self, bot, command):
+        buttons = bot.get("buttons", {}).get(command, [])
+        if not buttons:
+            return None
+        return {"inline_keyboard": [[{"text": item["title"], "callback_data": "bs:" + command + ":" + str(i)}]
+                                    for i, item in enumerate(buttons)]}
+
+    async def send(self, ident, chat, text, keyboard=None):
+        payload = {"chat_id": chat, "text": text[:4096]}
+        if keyboard:
+            payload["reply_markup"] = keyboard
+        await self.api(ident, "sendMessage", payload)
+
+    async def process(self, ident, event):
+        bot = self.bots().get(ident)
+        if not bot:
+            return
+        msg = event.get("message")
+        if msg:
+            content = msg.get("text", "")
+            if not content.startswith("/"):
+                return
+            name = content.split()[0][1:].split("@")[0].lower()
+            response = bot.get("commands", {}).get(name)
+            if response is None:
+                return
+            await self.send(ident, msg["chat"]["id"], self.render(response, msg.get("from", {})),
+                            self.keyboard(bot, name))
+            return
+        cb = event.get("callback_query")
+        if not cb:
+            return
+        parts = str(cb.get("data", "")).split(":")
+        if len(parts) != 3 or parts[0] != "bs":
+            return
+        name = parts[1]
+        try:
+            pos = int(parts[2])
+            item = bot.get("buttons", {}).get(name, [])[pos]
+            if pos < 0:
+                raise IndexError()
+        except (ValueError, IndexError):
+            await self.api(ident, "answerCallbackQuery", {"callback_query_id": cb["id"], "text": "Кнопка устарела"})
+            return
+        await self.api(ident, "answerCallbackQuery", {"callback_query_id": cb["id"]})
+        if cb.get("message"):
+            await self.send(ident, cb["message"]["chat"]["id"], self.render(item["reply"], cb.get("from", {})))
+
+    async def poll(self, ident):
+        delay = 2
+        while self.active and self.bots().get(ident, {}).get("enabled"):
+            try:
+                updates = await self.api(ident, "getUpdates", {
+                    "offset": self.offsets.get(ident, 0), "timeout": 25,
+                    "limit": 40, "allowed_updates": ["message", "callback_query"]
+                })
+                delay = 2
+                self.errors.pop(ident, None)
+                for event in updates:
+                    self.offsets[ident] = max(self.offsets.get(ident, 0), event["update_id"] + 1)
+                    try:
+                        await self.process(ident, event)
+                    except Exception as exc:
+                        LOG.warning("BotStudio event processing error: %s", type(exc).__name__)
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:
+                self.errors[ident] = str(exc)[:180]
+                await asyncio.sleep(delay)
+                delay = min(delay * 2, 30)
+
+    def panel_buttons(self):
+        buttons = []
+        for ident, bot in list(self.bots().items())[:5]:
+            buttons.append([{"text": ("🟢 " if bot["enabled"] else "⚪ ") + "@" + bot["username"],
+                             "callback": self.select, "args": (ident,)}])
+        buttons.append([{"text": "🔄 Обновить", "callback": self.refresh},
+                        {"text": "❔ Помощь", "callback": self.inlinehelp}])
+        return buttons
+
+    async def only_owner(self, call):
+        me = await self._client.get_me()
+        if call.from_user.id != me.id:
+            await call.answer("Нет доступа", show_alert=True)
+            return False
+        return True
+
+    async def refresh(self, call):
+        if not await self.only_owner(call):
+            return
+        lines = ["🤖 <b>BotStudio</b>"]
+        for ident, bot in self.bots().items():
+            lines.append(("🟢 " if bot["enabled"] else "⚪ ") + "@" + self.esc(bot["username"]) +
+                         " — <code>" + ident + "</code>")
+        if len(lines) == 1:
+            lines.append("Ботов нет. <code>.bsadd TOKEN</code>")
+        await call.edit("\n".join(lines), reply_markup=self.panel_buttons())
+
+    async def select(self, call, ident):
+        if not await self.only_owner(call):
+            return
+        bot = self.bots().get(ident)
+        if not bot:
+            await call.answer("Бот удалён")
+            return
+        lines = ["🤖 <b>@" + self.esc(bot["username"]) + "</b>", "ID: <code>" + ident + "</code>",
+                 "Запущен: " + ("да" if bot["enabled"] else "нет"),
+                 "Команды: " + ", ".join("/" + x for x in bot["commands"]),
+                 "\nРедактор: <code>.bscommand " + ident + " start | Привет!</code>",
+                 "<code>.bsbutton " + ident + " start | О нас | Информация</code>"]
+        await call.edit("\n".join(lines), reply_markup=[
+            [{"text": "⏹ Остановить" if bot["enabled"] else "▶️ Запустить",
+              "callback": self.toggle, "args": (ident,)}],
+            [{"text": "⬅️ Назад", "callback": self.refresh}]
+        ])
+
+    async def toggle(self, call, ident):
+        if not await self.only_owner(call):
+            return
+        bots = self.bots()
+        if ident not in bots:
+            await call.answer("Бот удалён")
+            return
+        bots[ident]["enabled"] = not bots[ident]["enabled"]
+        self.save(bots)
+        if bots[ident]["enabled"]:
+            self.start(ident)
+        else:
+            await self.stop(ident)
+        await self.select(call, ident)
+
+    async def inlinehelp(self, call):
+        if not await self.only_owner(call):
+            return
+        await call.edit(self.helptext(), reply_markup=[[{"text": "⬅️ Назад", "callback": self.refresh}]])
+
+    @staticmethod
+    def helptext():
+        return (
+            "🤖 <b>BotStudio</b>\n"
+            "<code>.bs</code> — панель с кнопками\n"
+            "<code>.bsadd TOKEN</code> — подключить бота (только Избранное)\n"
+            "<code>.bslist</code> — список\n"
+            "<code>.bsstart ID</code> / <code>.bsstop ID</code> — управление\n"
+            "<code>.bscommand ID start | Привет, {first_name}!</code>\n"
+            "<code>.bscommand ID help | Справка</code>\n"
+            "<code>.bsuncommand ID help</code> — удалить команду\n"
+            "<code>.bsbutton ID start | Каталог | Вот каталог</code>\n"
+            "<code>.bsbuttons ID start</code> — кнопки команды\n"
+            "<code>.bsunbutton ID start 1</code> — удалить кнопку\n"
+            "<code>.bsexport ID</code> — экспорт JSON без токена\n"
+            "<code>.bsimport ID</code> — импорт JSON ответом на файл\n"
+            "<code>.bsstatus ID</code> — состояние\n"
+            "<code>.bsdelete ID CONFIRM</code> — удалить конфигурацию\n"
+            "Подстановки: {first_name}, {username}, {user}, {id}.\n"
+            "Для работы боту нельзя иметь вебхук или другой процесс getUpdates."
+        )
+
+    @loader.owner
+    async def bscmd(self, message):
+        """Панель конструктора."""
+        bots = self.bots()
+        desc = "🤖 <b>BotStudio</b>\nБотов: {}. Создать: <code>.bsadd TOKEN</code>".format(len(bots))
+        try:
+            await self.inline.form(text=desc, message=message, reply_markup=self.panel_buttons(),
+                                   ttl=300, force_me=True)
+        except Exception:
+            await utils.answer(message, desc + "\n" + self.helptext())
+
+    @loader.owner
+    async def bshelpcmd(self, message):
+        """Все команды."""
+        await utils.answer(message, self.helptext())
+
+    @loader.owner
+    async def bsaddcmd(self, message):
+        """TOKEN — добавить бота по токену BotFather."""
+        token = utils.get_args_raw(message).strip()
+        if not TOKEN.fullmatch(token):
+            await utils.answer(message, "❌ Используй .bsadd TOKEN (в Избранном)")
+            return
+        # Remove the message containing the token, including in Saved Messages.
+        try:
+            await message.delete()
+        except Exception:
+            pass
+        async def notify(text):
+            await self._client.send_message(message.chat_id, text, parse_mode="html")
+        bots = self.bots()
+        if len(bots) >= 5:
+            await notify("❌ Лимит: 5 ботов")
+            return
+        try:
+            async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=15)) as session:
+                async with session.post("https://api.telegram.org/bot" + token + "/getMe") as response:
+                    data = await response.json(content_type=None)
+            if not data.get("ok"):
+                raise ValueError()
+        except Exception:
+            await notify("❌ Telegram не принял токен")
+            return
+        ident = str(data["result"]["id"])
+        if ident in bots:
+            await notify("❌ Бот уже добавлен")
+            return
+        name = data["result"].get("username", "unknown")
+        bots[ident] = {"token": token, "username": name, "enabled": False,
+                       "commands": {"start": "Привет, {first_name}!"}, "buttons": {}}
+        self.save(bots)
+        await notify("✅ @{} добавлен!\nID: <code>{}</code>\nЗапуск: <code>.bsstart {}</code>".format(
+            self.esc(name), ident, ident))
+
+    @loader.owner
+    async def bslistcmd(self, message):
+        """Список ботов."""
+        bots = self.bots()
+        rows = ["🤖 <b>Мои боты</b>"]
+        for ident, bot in bots.items():
+            rows.append(("🟢 " if bot["enabled"] else "⚪ ") + "@" + self.esc(bot["username"]) + " — <code>" + ident + "</code>")
+        await utils.answer(message, "\n".join(rows) if bots else "Нет ботов. .bsadd TOKEN")
+
+    @loader.owner
+    async def bsstartcmd(self, message):
+        """ID — включить бота."""
+        ident = utils.get_args_raw(message).strip()
+        if ident not in self.bots():
+            await utils.answer(message, "❌ Бот не найден")
+            return
+        bots = self.bots()
+        bots[ident]["enabled"] = True
+        self.save(bots)
+        self.start(ident)
+        await utils.answer(message, "▶️ Запущен. Ошибки: <code>.bsstatus {}</code>".format(ident))
+
+    @loader.owner
+    async def bsstopcmd(self, message):
+        """ID — остановить бота."""
+        ident = utils.get_args_raw(message).strip()
+        if ident not in self.bots():
+            await utils.answer(message, "❌ Бот не найден")
+            return
+        bots = self.bots()
+        bots[ident]["enabled"] = False
+        self.save(bots)
+        await self.stop(ident)
+        await utils.answer(message, "⏹ Бот остановлен")
+
+    @loader.owner
+    async def bsdeletecmd(self, message):
+        """ID CONFIRM — удалить бота из конструктора."""
+        parts = utils.get_args_raw(message).split()
+        if len(parts) != 2 or parts[1] != "CONFIRM" or parts[0] not in self.bots():
+            await utils.answer(message, "❌ .bsdelete ID CONFIRM")
+            return
+        ident = parts[0]
+        bots = self.bots()
+        bots[ident]["enabled"] = False
+        self.save(bots)
+        await self.stop(ident)
+        bots.pop(ident)
+        self.save(bots)
+        await utils.answer(message, "🗑 Конфигурация удалена (сам бот в BotFather остался)")
+
+    @loader.owner
+    async def bscommandcmd(self, message):
+        """ID command | текст — добавить/изменить команду."""
+        head, sep, value = utils.get_args_raw(message).partition(" | ")
+        args = head.split()
+        if not sep or len(args) != 2 or not CMD.fullmatch(args[1]) or not 0 < len(value) <= 3000:
+            await utils.answer(message, "❌ .bscommand ID start | Привет, {first_name}!")
+            return
+        ident, name = args[0], args[1].lower()
+        bots = self.bots()
+        if ident not in bots:
+            await utils.answer(message, "❌ Бот не найден")
+            return
+        commands = bots[ident]["commands"]
+        if len(commands) >= 50 and name not in commands:
+            await utils.answer(message, "❌ Лимит: 50 команд")
+            return
+        commands[name] = value
+        self.save(bots)
+        await utils.answer(message, "✅ /{} сохранена".format(name))
+
+    @loader.owner
+    async def bsuncommandcmd(self, message):
+        """ID command — удалить команду."""
+        args = utils.get_args_raw(message).split()
+        if len(args) != 2 or args[0] not in self.bots() or args[1] not in self.bots()[args[0]]["commands"]:
+            await utils.answer(message, "❌ .bsuncommand ID help")
+            return
+        bots = self.bots()
+        bots[args[0]]["commands"].pop(args[1])
+        bots[args[0]]["buttons"].pop(args[1], None)
+        self.save(bots)
+        await utils.answer(message, "✅ Команда удалена")
+
+    @loader.owner
+    async def bsbuttoncmd(self, message):
+        """ID command | Название | Ответ — добавить кнопку."""
+        chunks = utils.get_args_raw(message).split(" | ", 2)
+        if len(chunks) != 3:
+            await utils.answer(message, "❌ .bsbutton ID start | Каталог | Вот каталог")
+            return
+        args = chunks[0].split()
+        if len(args) != 2 or not CMD.fullmatch(args[1]):
+            await utils.answer(message, "❌ Укажи ID и имя команды")
+            return
+        ident, name = args[0], args[1].lower()
+        title, reply = chunks[1].strip(), chunks[2].strip()
+        bots = self.bots()
+        if ident not in bots or name not in bots[ident]["commands"]:
+            await utils.answer(message, "❌ Сначала создай команду .bscommand")
+            return
+        if not 0 < len(title) <= 45 or not 0 < len(reply) <= 3000:
+            await utils.answer(message, "❌ Название до 45, ответ до 3000 символов")
+            return
+        items = bots[ident]["buttons"].setdefault(name, [])
+        if len(items) >= 16:
+            await utils.answer(message, "❌ Максимум 16 кнопок на команду")
+            return
+        items.append({"title": title, "reply": reply})
+        self.save(bots)
+        await utils.answer(message, "✅ Кнопка добавлена")
+
+    @loader.owner
+    async def bsbuttonscmd(self, message):
+        """ID command — список кнопок."""
+        args = utils.get_args_raw(message).split()
+        if len(args) != 2 or args[0] not in self.bots():
+            await utils.answer(message, "❌ .bsbuttons ID start")
+            return
+        items = self.bots()[args[0]]["buttons"].get(args[1], [])
+        lines = ["{}. {}".format(i, self.esc(b["title"])) for i, b in enumerate(items, 1)]
+        await utils.answer(message, "🔘 Кнопки:\n" + ("\n".join(lines) or "(пусто)"))
+
+    @loader.owner
+    async def bsunbuttoncmd(self, message):
+        """ID command number — удалить кнопку."""
+        args = utils.get_args_raw(message).split()
+        if len(args) != 3 or not args[2].isdigit() or args[0] not in self.bots():
+            await utils.answer(message, "❌ .bsunbutton ID start 1")
+            return
+        bots = self.bots()
+        items = bots[args[0]]["buttons"].get(args[1], [])
+        i = int(args[2]) - 1
+        if i < 0 or i >= len(items):
+            await utils.answer(message, "❌ Кнопка не найдена")
+            return
+        items.pop(i)
+        self.save(bots)
+        await utils.answer(message, "✅ Кнопка удалена")
+
+    @loader.owner
+    async def bsstatuscmd(self, message):
+        """ID — состояние и последняя ошибка."""
+        ident = utils.get_args_raw(message).strip()
+        if ident not in self.bots():
+            await utils.answer(message, "❌ Бот не найден")
+            return
+        bot = self.bots()[ident]
+        task = self.tasks.get(ident)
+        await utils.answer(message, "🤖 @{}\nВключён: {}\nPolling: {}\nОшибка: <code>{}</code>".format(
+            self.esc(bot["username"]), bot["enabled"], bool(task and not task.done()),
+            self.esc(self.errors.get(ident, "нет"))))
+
+    @loader.owner
+    async def bsexportcmd(self, message):
+        """ID — экспорт JSON без токена."""
+        ident = utils.get_args_raw(message).strip()
+        if ident not in self.bots():
+            await utils.answer(message, "❌ Бот не найден")
+            return
+        bot = self.bots()[ident]
+        export = {"format": "BotStudio-v1", "commands": bot["commands"], "buttons": bot["buttons"]}
+        file = BytesIO(json.dumps(export, indent=2, ensure_ascii=False).encode("utf-8"))
+        file.name = "botstudio_{}.json".format(ident)
+        await self._client.send_file(message.chat_id, file, caption="📦 Конфигурация без токена")
+
+    @loader.owner
+    async def bsimportcmd(self, message):
+        """ID — импорт JSON из ответа на файл."""
+        ident = utils.get_args_raw(message).strip()
+        if ident not in self.bots():
+            await utils.answer(message, "❌ Бот не найден")
+            return
+        reply = await message.get_reply_message()
+        if not reply or not getattr(reply, "file", None) or (reply.file.size or 0) > 131072:
+            await utils.answer(message, "❌ Ответь на JSON-файл до 128 КБ")
+            return
+        try:
+            data = json.loads((await reply.download_media(file=bytes)).decode("utf-8-sig"))
+            if not isinstance(data, dict) or data.get("format") != "BotStudio-v1":
+                raise ValueError("Неверный формат")
+            commands, buttons = data["commands"], data["buttons"]
+            if not isinstance(commands, dict) or len(commands) > 50 or not isinstance(buttons, dict):
+                raise ValueError("Некорректные данные")
+            if any(not CMD.fullmatch(k) or not isinstance(v, str) or not 0 < len(v) <= 3000 for k, v in commands.items()):
+                raise ValueError("Некорректные команды")
+            for name, values in buttons.items():
+                if name not in commands or not isinstance(values, list) or len(values) > 16:
+                    raise ValueError("Некорректные кнопки")
+                for item in values:
+                    if (not isinstance(item, dict) or not isinstance(item.get("title"), str) or not isinstance(item.get("reply"), str)
+                        or not 0 < len(item["title"]) <= 45 or not 0 < len(item["reply"]) <= 3000):
+                        raise ValueError("Некорректная кнопка")
+            bots = self.bots()
+            bots[ident]["commands"] = commands
+            bots[ident]["buttons"] = buttons
+            self.save(bots)
+            await utils.answer(message, "✅ Импортировано {} команд".format(len(commands)))
+        except Exception as exc:
+            await utils.answer(message, "❌ Импорт не удался: " + self.esc(str(exc)[:180]))
