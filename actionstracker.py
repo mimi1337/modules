@@ -20,7 +20,7 @@ class HardActionsTrackerMod(loader.Module):
     REPO_RE = re.compile(r"^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$")
     MAX_REPOS = 12
     MAX_SEEN = 100
-    VERSION = "1.3.0"
+    VERSION = "1.4.0"
 
     def __init__(self):
         self.config = loader.ModuleConfig(
@@ -28,7 +28,7 @@ class HardActionsTrackerMod(loader.Module):
                 "github_token", "",
                 "GitHub PAT для приватных репозиториев/увеличения лимитов API. Не отправляй токен в чат.",
             ),
-            loader.ConfigValue("interval_seconds", 90, "Частота проверки Actions, не менее 45 секунд"),
+            loader.ConfigValue("interval_seconds", 60, "Частота запросов GitHub API. Без токена рекомендовано 60+ секунд."),
             loader.ConfigValue("notify_cancelled", False, "Уведомлять об отменённых сборках"),
         )
         self._poll_task = None
@@ -36,6 +36,8 @@ class HardActionsTrackerMod(loader.Module):
         self._session = None
         self._stopping = False
         self._errors = {}
+        self._animation_task = None
+        self._animation_phase = 0
 
     def _repos(self):
         value = self.get("repositories", {})
@@ -86,14 +88,17 @@ class HardActionsTrackerMod(loader.Module):
         self._stopping = False
         self._session = aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=35))
         self._poll_task = asyncio.create_task(self._monitor())
+        self._animation_task = asyncio.create_task(self._animate_progress())
 
     async def on_unload(self):
         self._stopping = True
-        task = self._poll_task
+        tasks = [t for t in (self._poll_task, self._animation_task) if t]
         self._poll_task = None
-        if task:
+        self._animation_task = None
+        for task in tasks:
             task.cancel()
-            await asyncio.gather(task, return_exceptions=True)
+        if tasks:
+            await asyncio.gather(*tasks, return_exceptions=True)
         if self._session and not self._session.closed:
             await self._session.close()
         self._session = None
@@ -225,7 +230,69 @@ class HardActionsTrackerMod(loader.Module):
             # Notification already delivered; sticker is optional.
             pass
 
-    async def _notify(self, repository, run):
+    def _progress_text(self, repository, run, phase=0):
+        dots = "." * (phase % 3 + 1)
+        url = run.get("html_url") or "https://github.com/{}/actions".format(repository)
+        return (
+            "🔨 <b>GitHub Actions — сборка идёт{}</b>\n\n"
+            "📦 <code>{}</code>\n"
+            "⚙️ {}\n"
+            "🌿 <code>{}</code>\n"
+            "⏳ Статус: <b>{}</b>\n"
+            "🔗 <a href=\"{}\">Открыть Actions</a>"
+        ).format(
+            dots, self._esc(repository), self._esc(run.get("name") or "Workflow"),
+            self._esc(run.get("head_branch") or "?"),
+            self._esc(run.get("status") or "queued"),
+            self._esc(url),
+        )
+
+    async def _animate_progress(self):
+        """Edit the same Saved Messages bubble, never send a stream of messages."""
+        while not self._stopping:
+            try:
+                await asyncio.sleep(8)
+                self._animation_phase = (self._animation_phase + 1) % 3
+                for repository, state in list(self._repos().items()):
+                    active = state.get("active", {}) or {}
+                    # Limit edits to one active run per repository per tick.
+                    for key, info in list(active.items())[:1]:
+                        mid = info.get("message_id")
+                        if not mid:
+                            continue
+                        try:
+                            await self._client.edit_message(
+                                "me", int(mid),
+                                self._progress_text(repository, info["run"], self._animation_phase),
+                                parse_mode="html", link_preview=False
+                            )
+                        except Exception:
+                            pass
+            except asyncio.CancelledError:
+                raise
+            except Exception:
+                await asyncio.sleep(10)
+
+    async def _announce_running(self, repository, run, current, repositories):
+        key = self._run_key(run)
+        active = current.setdefault("active", {})
+        if key in active:
+            active[key]["run"] = self._compact_run(run)
+            return
+        sent = await self._client.send_message(
+            "me", self._progress_text(repository, run), parse_mode="html",
+            link_preview=False
+        )
+        active[key] = {"message_id": sent.id, "run": self._compact_run(run)}
+        self._save_repos(repositories)
+
+    @staticmethod
+    def _compact_run(run):
+        return {k: run.get(k) for k in (
+            "id", "run_attempt", "name", "head_branch", "status", "html_url"
+        )}
+
+    async def _notify(self, repository, run, progress_message_id=None):
         conclusion = run.get("conclusion") or "unknown"
         good = conclusion == "success"
         icon = "✅" if good else "❌"
@@ -263,8 +330,21 @@ class HardActionsTrackerMod(loader.Module):
                 message += "Подробности — в GitHub Actions.\n"
         if url.startswith("https://github.com/"):
             message += '\n🔗 <a href="{}">Открыть сборку</a>'.format(url)
-        await self._client.send_message("me", message, parse_mode="html",
-                                        link_preview=False)
+        if progress_message_id:
+            try:
+                await self._client.edit_message(
+                    "me", int(progress_message_id), message,
+                    parse_mode="html", link_preview=False
+                )
+            except Exception:
+                # If the progress message was deleted, send the final result separately.
+                await self._client.send_message(
+                    "me", message, parse_mode="html", link_preview=False
+                )
+        else:
+            await self._client.send_message(
+                "me", message, parse_mode="html", link_preview=False
+            )
         if good:
             await self._send_sticker()
 
@@ -272,38 +352,68 @@ class HardActionsTrackerMod(loader.Module):
         runs = await self._runs(repository)
         repositories = self._repos()
         if repository not in repositories:
-            return
-        current = repositories[repository]
-        known = set(current.get("seen", []))
-        # At add: ignore old completed runs but track running ones for future completion.
-        if initial or not current.get("bootstrapped", False):
-            known.update(self._run_key(r) for r in runs if self._completed(r))
-            current["seen"] = list(known)[-self.MAX_SEEN:]
-            current["bootstrapped"] = True
-            current["last_check"] = self._time(datetime.datetime.now(
-                datetime.timezone.utc).isoformat())
-            self._save_repos(repositories)
             return 0
-        done = [r for r in runs if self._completed(r)]
-        unseen = [r for r in done if self._run_key(r) not in known]
-        count = 0
-        # Deliver oldest first. Mark after successful notification to retry failed sends.
-        for run in reversed(unseen):
-            if repository not in self._repos():
-                break
+        current = repositories[repository]
+        known = list(current.get("seen", []))
+        known_set = set(known)
+        active = current.setdefault("active", {})
+        fresh = initial or not current.get("bootstrapped", False)
+
+        # Only pre-existing completed runs are ignored when adding a repo.
+        if fresh:
+            for run in runs:
+                if self._completed(run):
+                    key = self._run_key(run)
+                    if key not in known_set:
+                        known.append(key)
+                        known_set.add(key)
+            current["seen"] = known[-self.MAX_SEEN:]
+            current["bootstrapped"] = True
+
+        # Announce jobs that are still running, including runs already active
+        # when the repo was initially added.
+        for run in reversed(runs):
+            if self._completed(run):
+                continue
+            if run.get("status") not in ("queued", "in_progress", "waiting", "pending", "requested"):
+                continue
             key = self._run_key(run)
+            if key not in known_set:
+                await self._announce_running(repository, run, current, repositories)
+
+        count = 0
+        for run in reversed(runs):
+            if not self._completed(run):
+                continue
+            key = self._run_key(run)
+            if key in known_set:
+                if key in active:
+                    active.pop(key, None)
+                    self._save_repos(repositories)
+                continue
+            progress_id = active.get(key, {}).get("message_id")
             if self._should_notify(run, self.config["notify_cancelled"]):
-                await self._notify(repository, run)
+                await self._notify(repository, run, progress_id)
                 count += 1
-            known.add(key)
-            current["seen"] = list(known)[-self.MAX_SEEN:]
-            current["last_check"] = self._time(datetime.datetime.now(
-                datetime.timezone.utc).isoformat())
+            elif progress_id:
+                try:
+                    await self._client.edit_message(
+                        "me", int(progress_id),
+                        "⏹️ Сборка {} завершена: {}".format(
+                            self._esc(repository), self._esc(run.get("conclusion"))
+                        ), parse_mode="html"
+                    )
+                except Exception:
+                    pass
+            known.append(key)
+            known_set.add(key)
+            current["seen"] = known[-self.MAX_SEEN:]
+            active.pop(key, None)
             self._save_repos(repositories)
-        if not unseen:
-            current["last_check"] = self._time(datetime.datetime.now(
-                datetime.timezone.utc).isoformat())
-            self._save_repos(repositories)
+
+        current["last_check"] = self._time(datetime.datetime.now(
+            datetime.timezone.utc).isoformat())
+        self._save_repos(repositories)
         return count
 
     async def _check_all(self):
@@ -321,7 +431,7 @@ class HardActionsTrackerMod(loader.Module):
         while not self._stopping:
             try:
                 await self._check_all()
-                delay = max(45, min(int(self.config["interval_seconds"]), 3600))
+                delay = max(15, min(int(self.config["interval_seconds"]), 3600))
                 await asyncio.sleep(delay)
             except asyncio.CancelledError:
                 raise
@@ -338,7 +448,7 @@ class HardActionsTrackerMod(loader.Module):
             raw = utils.get_args_raw(message).strip()
         args = raw.split()
         cmd = args[0].lower() if args else "list"
-        known = ("add", "remove", "del", "list", "status", "check",
+        known = ("add", "remove", "del", "list", "status", "check", "ping",
                  "sticker", "test", "help", "?", "version")
         # A pasted GitHub URL is an 'add' command, whether on one line or many.
         if cmd not in known:
@@ -360,7 +470,7 @@ class HardActionsTrackerMod(loader.Module):
             if cmd in ("help", "?"):
                 await utils.answer(
                     message,
-                    "📡 <b>ActionsTracker v1.3.0</b>\n\n"
+                    "📡 <b>ActionsTracker v1.4.0</b>\n\n"
                     "<code>.gact https://github.com/owner/repo/actions</code> — URL напрямую\n"
                     "<code>.gact add https://github.com/owner/repo</code> — тоже работает\n"
                     "Или ответь <code>.gact</code> на сообщение со ссылкой.\n"
@@ -427,7 +537,7 @@ class HardActionsTrackerMod(loader.Module):
                     lines += [
                         "",
                         "⏱ Интервал: {} сек.".format(
-                            max(45, int(self.config["interval_seconds"]))
+                            max(15, int(self.config["interval_seconds"]))
                         ),
                         "🎉 Стикер: {}".format(
                             "настроен" if self.get("success_sticker_message", None) else "не задан"
@@ -437,6 +547,16 @@ class HardActionsTrackerMod(loader.Module):
                         ),
                     ]
                 await utils.answer(message, "\n".join(lines)[:4000])
+                return
+            if cmd == "ping":
+                saved = await self._client.send_message(
+                    "me", "📬 <b>ActionsTracker v1.4.0</b>\n"
+                    "Тест связи: уведомления в Избранное работают ✅",
+                    parse_mode="html", link_preview=False
+                )
+                await utils.answer(
+                    message, "✅ Отправил тест в Избранное (ID {}).".format(saved.id)
+                )
                 return
             if cmd == "check":
                 await utils.answer(message, "🔄 Проверяю GitHub Actions...")
