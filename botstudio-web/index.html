@@ -1,56 +1,70 @@
 <!doctype html>
-<html lang="ru"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
-<meta name="theme-color" content="#0b1020"><title>BotStudio Web · hardst1ly</title>
+<html lang="ru">
+<head>
+<meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>BotStudio — Python Workspace · @hardst1ly</title>
+<meta name="theme-color" content="#0d111d">
 <style>
-:root{color-scheme:dark;--bg:#0b1020;--surface:#171d30;--surface2:#20283e;--border:#323d55;--text:#f0f3ff;--muted:#9aa7c1;--accent:#8b75ff;--red:#ff6c85;--green:#58d6ab}
-*{box-sizing:border-box}body{margin:0;background:radial-gradient(ellipse at 85% 0%,#2b2258 0%,transparent 47%),var(--bg);color:var(--text);font:15px/1.5 system-ui,-apple-system,Segoe UI,sans-serif}
-button,input,textarea{font:inherit}button{cursor:pointer}button:disabled{opacity:.45;cursor:default}a{color:#afa3ff}
-.shell{max-width:1200px;margin:auto;padding:28px 20px 60px}
-.top{display:flex;justify-content:space-between;align-items:center;gap:12px;margin-bottom:28px}.brand{font-size:12px;color:#ad9aff;font-weight:750;letter-spacing:2.4px}
-h1{font-size:30px;letter-spacing:-1px;margin:2px 0}h2{font-size:19px;margin:0 0 16px}h3{font-size:16px;margin:0}
-.grid{display:grid;grid-template-columns:310px 1fr;gap:18px;align-items:start}.panel{padding:20px;background:linear-gradient(140deg,#192138,#161c2e);border:1px solid var(--border);border-radius:20px;box-shadow:0 15px 45px #0002;margin-bottom:16px}
-.btn{background:var(--surface2);color:var(--text);padding:9px 14px;border:1px solid var(--border);border-radius:12px;font-weight:650}.btn:hover{filter:brightness(1.16)}
-.btn.primary{background:linear-gradient(100deg,#7864f2,#ad78ff);border:0}.btn.danger{background:#3d2738;color:#ffa5b5;border-color:#744354}
-.btn.small{padding:6px 10px;font-size:12px}
-.row{display:flex;align-items:center;gap:9px;flex-wrap:wrap}.between{justify-content:space-between}.grow{flex:1}
-label{display:block;font-size:13px;color:var(--muted);margin:14px 0 7px}
-input,textarea{background:#0f1627;color:var(--text);width:100%;padding:11px 12px;border:1px solid var(--border);border-radius:11px;outline:none}
-input:focus,textarea:focus{border-color:var(--accent)}textarea{resize:vertical;min-height:100px}
-p,.hint{color:var(--muted);margin:9px 0}.hint{font-size:12px}
-.bot{width:100%;text-align:left;background:transparent;border:1px solid transparent;border-radius:12px;padding:12px;color:var(--text);display:block;margin:4px 0}
-.bot:hover,.bot.active{background:#2c294b;border-color:#60548b}
-.dot{display:inline-block;width:8px;height:8px;border-radius:50%;background:#7a829a;margin-right:5px}.dot.on{background:var(--green);box-shadow:0 0 10px #58d6ab88}
-.username{font-weight:730}.muted{color:var(--muted)}.mono{font:12px ui-monospace,SFMono-Regular,monospace}
-.tabs{display:flex;gap:8px;margin:0 0 18px;overflow:auto}.tabs .btn{white-space:nowrap}.tabs .btn.active{background:#484080;border-color:#8b75ff}
-.item{border-top:1px solid #313b52;padding:15px 0}.item:first-child{border:0}.item .title{font-weight:700;font-size:15px}.item .preview{font-size:13px;color:var(--muted);max-height:42px;overflow:hidden}
-.banner{border:1px solid #6f5970;border-radius:12px;padding:12px;background:#32253c;color:#ffd0d8;margin:12px 0;font-size:13px;word-break:break-word}
-.success{border-color:#357a64;background:#1a3935;color:#aaf4d6}
-.empty{text-align:center;padding:36px;color:var(--muted)}
-.hidden{display:none!important}.login{max-width:430px;margin:10vh auto}.login h1{margin-bottom:22px}.foot{font-size:12px;color:var(--muted);padding:20px 0}
-dialog{width:min(96vw,530px);max-height:92vh;overflow:auto;border:1px solid #475071;border-radius:20px;padding:22px;background:var(--surface);color:var(--text);box-shadow:0 15px 90px #000c}
-dialog::backdrop{background:#02040dbb}.pre{white-space:pre-wrap;word-break:break-word}.issue{color:#ff8a9b;font-size:12px}
-@media(max-width:780px){.grid{grid-template-columns:1fr}.shell{padding:18px 13px 40px}.top{align-items:start}.panel{padding:16px}h1{font-size:26px}}
-</style></head>
+:root{color-scheme:dark;--bg:#0c101b;--panel:#181f30;--panel2:#1c2639;--border:#333f56;--text:#eaf0fc;--muted:#95a5bc;--primary:#8377fa;--green:#59d9ac;--red:#ff768a}
+*{box-sizing:border-box}body{margin:0;background:radial-gradient(ellipse at 90% -10%,#3a2b6b55,transparent 42%),var(--bg);font:14px/1.55 system-ui,-apple-system,"Segoe UI",sans-serif;color:var(--text)}
+button,input,textarea{font:inherit}button{cursor:pointer}button:disabled{opacity:.45;cursor:not-allowed}
+h1,h2,p{margin:0}h1{font-size:27px;line-height:1.2;letter-spacing:-.7px}h2{font-size:15px;font-weight:750}small,.muted{color:var(--muted)}small{font-size:12px}
+button:focus-visible,input:focus-visible,textarea:focus-visible{outline:2px solid #aa9eff}
+.btn{border:1px solid var(--border);background:#263149;color:var(--text);border-radius:10px;padding:9px 13px;font-weight:650;white-space:nowrap}
+.btn:hover:not(:disabled){filter:brightness(1.15)}.btn.primary{background:linear-gradient(115deg,#6b5df2,#9878fa);border-color:transparent}.btn.green{background:#1f594e;border-color:#3a9278}.btn.red{background:#512b3a;border-color:#9b4256}.btn.sm{padding:7px 10px;font-size:12px}
+input,textarea{background:#101827;color:var(--text);border:1px solid var(--border);border-radius:10px;padding:11px 12px;width:100%}
+.wrap{max-width:1440px;margin:auto;padding:20px}.headline{display:flex;justify-content:space-between;align-items:center;gap:14px;margin-bottom:18px}.brand{color:#ae9dff;font-size:11px;font-weight:800;letter-spacing:2.1px}.pill{background:#293148;border:1px solid #3b4861;border-radius:999px;padding:5px 10px;font-size:11px;color:#bac8dd}
+.grid{display:grid;grid-template-columns:255px minmax(300px,1fr);gap:13px}.box{border:1px solid var(--border);background:linear-gradient(145deg,#1b2335,#151c2b);border-radius:15px;min-width:0;overflow:hidden}
+.side{display:flex;flex-direction:column;min-height:600px}.side-head,.bar{padding:14px;border-bottom:1px solid var(--border);display:flex;align-items:center;gap:8px;flex-wrap:wrap;justify-content:space-between}
+.files{flex:1;padding:8px}.file{display:flex;width:100%;border:1px solid transparent;border-radius:9px;background:none;color:var(--text);text-align:left;padding:10px 9px;align-items:center;gap:8px;word-break:break-word}
+.file.active{background:#393365;border-color:#5e57a1}.file:hover{background:#27334b}
+.file .name{flex:1}.file .mark{font-size:16px}.meta{padding:11px;border-top:1px solid var(--border);font-size:12px;color:var(--muted)}
+.main{display:flex;flex-direction:column;min-height:600px}.tools{display:flex;gap:7px;flex-wrap:wrap}.filename{font:600 14px ui-monospace,SFMono-Regular,Consolas,monospace}
+#editor{flex:1;min-height:340px;resize:vertical;border:0;border-radius:0;background:#101725;padding:17px;color:#d8e7ff;font:14px/1.6 ui-monospace,SFMono-Regular,Consolas,monospace;tab-size:4;outline:none;white-space:pre;overflow:auto}
+.console-wrap{border-top:1px solid var(--border);background:#0b111c}.console-head{display:flex;justify-content:space-between;align-items:center;padding:10px 14px;border-bottom:1px solid #273349}.console{min-height:170px;max-height:320px;overflow:auto;white-space:pre-wrap;overflow-wrap:anywhere;margin:0;padding:14px;font:12px/1.55 ui-monospace,SFMono-Regular,Consolas,monospace;color:#cfe0f7}
+.warn{color:#f6c98b}.err{color:#ff8da0}.ok{color:#8ce0b8}.info{color:#8fa8db}
+.stack{display:flex;gap:8px;align-items:center;flex-wrap:wrap}.notice{border:1px solid #7e693e;background:#332c20;color:#f7d69a;padding:10px 13px;border-radius:11px;margin-bottom:15px;font-size:12px}
+#login{max-width:440px;margin:9vh auto;padding:28px;background:#192134;border:1px solid var(--border);border-radius:20px;box-shadow:0 16px 60px #0004}
+#login label{display:block;margin:22px 0 8px;color:#adb9cd}
+#login .btn{width:100%;margin-top:14px}
+.hidden{display:none!important}#message{margin:9px 0;color:#ffb1bf;min-height:17px;font-size:12px}
+footer{margin-top:14px;color:var(--muted);font-size:12px}
+@media(max-width:760px){.wrap{padding:12px}.grid{grid-template-columns:1fr}.side{min-height:150px}.files{max-height:175px;overflow-y:auto}.main{min-height:500px}.headline{align-items:flex-start}#editor{min-height:270px}}
+</style>
+</head>
 <body>
-<div id="login" class="login panel">
-<div class="brand">HARDST1LY LABS</div><h1>🤖 BotStudio Web</h1>
-<p>Конструктор ботов без сервера. Проекты шифруются паролем и сохраняются только в этом браузере.</p>
-<form id="loginForm"><label for="pass">Пароль для локальных проектов (минимум 12 символов)</label><input id="pass" type="password" autocomplete="current-password" required>
-<button class="btn primary" type="submit" style="width:100%;margin-top:15px">Войти →</button></form>
-<div id="loginError" class="banner hidden"></div>
+<section id="login">
+  <div class="brand">HARDST1LY LABS</div>
+  <h1>🐍 BotStudio</h1>
+  <p class="muted" style="margin-top:9px">Python Workspace — файлы, редактор, запуск и логи прямо в браузере.</p>
+  <form id="login-form">
+    <label for="password">Пароль для локальных файлов</label>
+    <input id="password" type="password" minlength="12" autocomplete="current-password" placeholder="От 12 символов" required>
+    <button type="submit" class="btn primary" id="login-button">Открыть рабочее пространство</button>
+  </form>
+  <div id="message"></div>
+  <small>Пароль шифрует файлы в твоём браузере. GitHub Pages не запускает фоновые процессы.</small>
+</section>
+<div class="wrap hidden" id="workspace">
+  <header class="headline">
+    <div><div class="brand">HARDST1LY LABS · GITHUB PAGES</div><h1>🐍 Python Workspace</h1></div>
+    <div class="stack"><span class="pill" id="runtime">● Не запущено</span><button class="btn sm" id="export">↓ Backup</button><button class="btn sm" id="lock">🔒 Закрыть</button></div>
+  </header>
+  <div class="notice">Python работает через Pyodide внутри браузера. Закроешь вкладку — скрипт остановится. Telegram-боты с обычными сокетами и круглосуточный хостинг здесь не работают.</div>
+  <div class="grid">
+    <aside class="box side">
+      <div class="side-head"><h2>📁 Файлы</h2><div class="stack"><button class="btn sm" id="new-file">＋</button><button class="btn sm" id="upload-file">↑</button><input type="file" id="file-picker" accept=".py,.txt,.json,.md,.csv" multiple hidden></div></div>
+      <div class="files" id="files"></div>
+      <div class="meta">Текстовые файлы: .py, .txt, .json, .md, .csv. Сохраняются зашифрованными локально.</div>
+    </aside>
+    <main class="box main">
+      <div class="bar"><div><div class="filename" id="active-filename">main.py</div><small id="save-state">Сохранено</small></div>
+      <div class="tools"><button class="btn sm" id="rename">✎ Имя</button><button class="btn sm red" id="delete">🗑</button><button class="btn sm green" id="run">▶ Запуск</button><button class="btn sm red" id="stop" disabled>■ Стоп</button></div></div>
+      <textarea id="editor" spellcheck="false" placeholder="# Пиши Python здесь..."></textarea>
+      <section class="console-wrap"><div class="console-head"><h2>⌨ Консоль</h2><button class="btn sm" id="clear">Очистить</button></div><pre class="console" id="console">Готов к запуску Python.</pre></section>
+    </main>
+  </div>
+  <footer>Автор: @hardst1ly · Pyodide в Web Worker · AES-GCM для файлов · Только в этом браузере</footer>
 </div>
-<div id="app" class="shell hidden">
-<header class="top"><div><div class="brand">HARDST1LY LABS · GITHUB PAGES</div><h1>🤖 BotStudio</h1><div class="muted">Конструктор команд и кнопок · GitHub Pages</div></div>
-<div class="row"><button id="refresh" class="btn small">↻ Обновить</button><button id="logout" class="btn small danger">Выйти</button></div></header>
-<div id="notice" class="banner hidden"></div>
-<div class="grid"><aside class="panel">
-<div class="row between"><h2>Мои боты</h2><button id="addBot" class="btn small primary">＋ Добавить</button></div>
-<div id="bots"></div>
-<p class="hint">Токены здесь не нужны. Проекты остаются только в этом браузере.</p>
-</aside>
-<section id="workspace"><div class="panel empty">Выбери бота или добавь нового ✨</div></section></div>
-<div class="foot">BotStudio Web · Автор @hardst1ly · Данные шифруются в браузере. Для настоящего запуска ботов нужен хостинг.</div>
-</div>
-<dialog id="modal"><form id="modalForm"><h2 id="modalTitle">Редактор</h2><div id="fields"></div><div class="row" style="margin-top:20px"><button type="submit" class="btn primary grow">Сохранить</button><button type="button" id="closeModal" class="btn">Отмена</button></div></form></dialog>
-<script src="./app.js?v=20261130-fix1" defer></script>
+<script src="./app.js?v=20261130-runner1" defer></script>
 </body></html>
