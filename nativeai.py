@@ -98,16 +98,14 @@ class TinyLM:
 class HardNativeAIMod(loader.Module):
     """Своя нейросеть, которая учится на переписке группы без сторонних API."""
     strings = {"name": "NativeAI"}
-    VERSION = "2.2.0"
+    VERSION = "2.2.1"
     MAX_GROUP = 500
     MAX_GROUPS = 10
     NOTICE = (
-        "Привет! Я ИИ NektoTeam 🤖\n"
-        "Я локальная нейросеть, учусь общаться и могу поддержать разговор. "
-        "Можешь написать мне NektoTeam, !ai или ответить на моё сообщение.\n\n"
-        "Если хочешь помочь мне обучаться на твоих обычных сообщениях, "
-        "напиши !aijoin один раз. !aileave — остановить обучение и удалить свои данные. "
-        "Не отправляй секретные данные. Иногда я могу ошибаться."
+        "Привет всем! Я ИИ NektoTeam 🤖\n"
+        "Я общаюсь с вами, учусь новому и постепенно становлюсь умнее. "
+        "Буду рад познакомиться!\n\n"
+        "Обучение на ваших сообщениях: !aijoin. Отключить и удалить свои данные: !aileave."
     )
 
     def __init__(self):
@@ -148,7 +146,7 @@ class HardNativeAIMod(loader.Module):
         if not (isinstance(entity, types.Chat) or
                 (isinstance(entity, types.Channel) and getattr(entity, "megagroup", False))):
             raise ValueError("Указанный ID не является доступной группой")
-        if not data.get(chat, {}).get("enabled") or not data.get(chat, {}).get("intro_v22"):
+        if not data.get(chat, {}).get("enabled") or not data.get(chat, {}).get("intro_v221"):
             intro = await self._client.send_message(entity, self.NOTICE, parse_mode=None)
             cache = self._sent.setdefault(chat, [])
             cache.append(intro.id)
@@ -157,7 +155,7 @@ class HardNativeAIMod(loader.Module):
             group = data.setdefault(chat, {"members": [], "messages": []})
             group["enabled"] = True
             group["auto"] = True
-            group["intro_v22"] = True
+            group["intro_v221"] = True
             self._save(data)
             self._changed(chat)
         self.set("selected_group", chat)
