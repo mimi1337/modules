@@ -98,14 +98,13 @@ class TinyLM:
 class HardNativeAIMod(loader.Module):
     """Своя нейросеть, которая учится на переписке группы без сторонних API."""
     strings = {"name": "NativeAI"}
-    VERSION = "2.2.1"
+    VERSION = "2.3.0"
     MAX_GROUP = 500
     MAX_GROUPS = 10
     NOTICE = (
-        "Привет всем! Я ИИ NektoTeam 🤖\n"
-        "Я общаюсь с вами, учусь новому и постепенно становлюсь умнее. "
-        "Буду рад познакомиться!\n\n"
-        "Обучение на ваших сообщениях: !aijoin. Отключить и удалить свои данные: !aileave."
+        "В этой группе включены автоматические ответы ИИ NektoTeam. "
+        "Обучение на своих сообщениях: !aijoin. "
+        "Остановить обучение и удалить свои данные: !aileave."
     )
 
     def __init__(self):
@@ -146,16 +145,14 @@ class HardNativeAIMod(loader.Module):
         if not (isinstance(entity, types.Chat) or
                 (isinstance(entity, types.Channel) and getattr(entity, "megagroup", False))):
             raise ValueError("Указанный ID не является доступной группой")
-        if not data.get(chat, {}).get("enabled") or not data.get(chat, {}).get("intro_v221"):
-            intro = await self._client.send_message(entity, self.NOTICE, parse_mode=None)
-            cache = self._sent.setdefault(chat, [])
-            cache.append(intro.id)
-            del cache[:-40]
+        previous = data.get(chat, {})
+        if not previous.get("enabled"):
+            # One transparent activation notice, without a greeting or repeated intro.
+            await self._client.send_message(entity, self.NOTICE, parse_mode=None)
             data = self._groups()
             group = data.setdefault(chat, {"members": [], "messages": []})
             group["enabled"] = True
             group["auto"] = True
-            group["intro_v221"] = True
             self._save(data)
             self._changed(chat)
         self.set("selected_group", chat)
@@ -333,28 +330,36 @@ class HardNativeAIMod(loader.Module):
                 best = (score, x["text"])
         return best[1]
 
+    @staticmethod
+    def _casual(text):
+        # Only present message text; no bot-name prefix or canned signatures.
+        text = re.sub(r"\s+", " ", str(text or "")).strip()
+        text = re.sub(r"^(?:🤖\s*)?(?:NektoTeam|NativeAI)\s*[:—-]\s*", "", text, flags=re.I)
+        return text[:240].lower().rstrip(".")
+
     async def _answer(self, chat, prompt, generate=False):
         prompt = self._clean(prompt)
         if not prompt:
-            raise ValueError("Напиши вопрос")
+            return ""
         if not generate:
             normalized = " ".join(tokens(prompt)).strip(" .!?,:")
-            if not normalized or normalized in ("привет", "ку", "здарова", "дарова", "хай", "hello", "hi", "салам", "сәлем"):
-                return "🤖 NektoTeam: Привет! Я локальный ИИ NektoTeam. Как дела?"
+            if normalized in ("привет", "ку", "здарова", "дарова", "хай", "hello", "hi"):
+                return "дарова"
+            if normalized in ("салам", "сәлем"):
+                return "салам"
             if normalized in ("кто ты", "ты кто", "как тебя зовут", "что ты", "ты бот"):
-                return "🤖 NektoTeam: Я экспериментальная нейросеть, обучаюсь на примерах общения в этой группе."
+                return "я ии nektoteam"
             example = self._example(chat, prompt)
             if example:
-                return "🤖 NektoTeam · пример из этой группы:\n" + example
+                return self._casual(example)
         model = self._models.get(chat)
         if model is None:
             try:
                 model = await self._train(chat)
-            except ValueError as e:
-                return "🤖 NektoTeam: Пока учусь разговаривать. Мне нужно больше обучающих примеров."
-        text = model.generate(prompt, limit=24)
-        return ("🤖 NektoTeam · экспериментальный ответ:\n" + text
-                if text else "🤖 NektoTeam: пока не могу ответить.")
+            except ValueError:
+                return ""
+        text = self._casual(model.generate(prompt, limit=18))
+        return text
 
     async def watcher(self, message):
         if not getattr(message, "is_group", False) or not getattr(message, "sender_id", None):
@@ -370,11 +375,11 @@ class HardNativeAIMod(loader.Module):
         cmd = cmd.lower()
         if cmd == "!aijoin":
             self._join(message)
-            await message.reply("🤖 Обучение на твоих новых сообщениях включено. !aileave — удалить их.", parse_mode=None)
+            await message.reply("обучение включено. !aileave — отключить и удалить данные", parse_mode=None)
             return
         if cmd in ("!aileave", "!aiforget"):
             n = self._forget(message)
-            await message.reply("🤖 Обучение на твоих сообщениях отключено. Удалено: {}".format(n), parse_mode=None)
+            await message.reply("обучение отключено, удалено сообщений: {}".format(n), parse_mode=None)
             return
         self._record(message, raw)
         if getattr(message, "out", False):
@@ -400,9 +405,9 @@ class HardNativeAIMod(loader.Module):
             if named:
                 prompt = re.sub(r"^(?:@?nektoteam|некто(?:тим)?)[\s,:!?]*", "", raw, flags=re.I).strip()
             reply = await self._answer(chat, prompt or "привет")
-            if not self._groups().get(chat, {}).get("enabled"):
+            if not reply or not self._groups().get(chat, {}).get("enabled"):
                 return
-            sent = await message.reply(reply[:2000], parse_mode=None, link_preview=False)
+            sent = await message.reply(reply, parse_mode=None, link_preview=False)
             cache = self._sent.setdefault(chat, [])
             cache.append(sent.id)
             del cache[:-40]
@@ -433,7 +438,7 @@ class HardNativeAIMod(loader.Module):
                 target = self._group_id(rest)
                 title = await self._enable_group(target)
                 await utils.answer(message, "✅ NativeAI: <b>{}</b>\nID: <code>{}</code>\n"
-                    "NektoTeam представился в новой группе. Автообщение включено по умолчанию. !aijoin — обучение на сообщениях участника.\n"
+                    "Автообщение включено по умолчанию. !aijoin — обучение на сообщениях участника.\n"
                     "Управление: .nai stats / train / auto on".format(html.escape(title), target))
             elif cmd == "unset":
                 target = self._group_id(rest) if rest else (selected or here)
@@ -468,7 +473,8 @@ class HardNativeAIMod(loader.Module):
                     await utils.answer(message, "🧠 Обучено локально\nТокенов: {}\nСловарь: {}\nLoss: {:.3f}".format(
                         model.train_tokens, len(model.words), model.loss))
                 else:
-                    await utils.answer(message, html.escape(await self._answer(chat, rest, cmd == "gen")))
+                    result = await self._answer(chat, rest, cmd == "gen")
+                    await utils.answer(message, html.escape(result) if result else "Пока недостаточно данных. .nai stats")
             elif cmd == "forget":
                 await utils.answer(message, "✅ Удалено твоих сообщений: {}".format(self._forget(message)))
             elif cmd == "clear":
@@ -490,7 +496,7 @@ class HardNativeAIMod(loader.Module):
                         "нужны новые данные" if model is None else "модель в RAM",
                         "{:.3f}".format(model.loss) if model else "—"))
             else:
-                await utils.answer(message, "🤖 <b>NektoTeam 2.2</b> — локальная нейросеть\n\n"
+                await utils.answer(message, "🤖 <b>NektoTeam 2.3</b> — локальная нейросеть\n\n"
                     "<code>.nai set -100...</code> — подключить группу по ID\n"
                     "<code>.nai unset ID</code> — отключить группу\n"
                     "<code>.nai groups</code> — список групп\n"
