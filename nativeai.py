@@ -4,6 +4,11 @@
 import asyncio
 import collections
 import html
+import hashlib
+import json
+import os
+import tempfile
+from pathlib import Path
 import re
 import time
 
@@ -98,7 +103,7 @@ class TinyLM:
 class HardNativeAIMod(loader.Module):
     """Своя нейросеть, которая учится на переписке группы без сторонних API."""
     strings = {"name": "NativeAI"}
-    VERSION = "2.5.0"
+    VERSION = "2.6.0"
     MAX_GROUP = 500
     MAX_GROUPS = 50
     MAX_STYLE = 3000
@@ -127,6 +132,7 @@ class HardNativeAIMod(loader.Module):
         self._style_epoch = 0
         self._style_scan = asyncio.Lock()
         self._sending = set()
+        self._file_error = ""
 
     def _groups(self):
         value = self.get("group_corpus_v2", {})
@@ -141,17 +147,144 @@ class HardNativeAIMod(loader.Module):
     def _chat_enabled(self):
         return bool(self.get("chat_enabled", True))
 
+    def _style_mode(self):
+        return self.get("style_mode", "all")
+
     def _style_rows(self):
-        # Shared style only uses messages explicitly permitted for cross-group training.
+        mode = self._style_mode()
         rows = []
-        for gid, info in self._groups().items():
-            if not info.get("enabled"):
-                continue
-            allowed = set(info.get("global_members", []))
-            for row in info.get("messages", []):
-                if row.get("user") in allowed and row.get("user") != str(self._owner_id):
-                    rows.append(row)
+        if mode in ("me", "all"):
+            rows.extend(self.get("own_corpus_v26", []) or [])
+        if mode in ("others", "all"):
+            rows.extend({"text": x} for x in (self.get("imported_corpus_v26", []) or []))
+            for gid, info in self._groups().items():
+                if not info.get("enabled"):
+                    continue
+                allowed = set(info.get("global_members", []))
+                for row in info.get("messages", []):
+                    if row.get("user") in allowed and row.get("user") != str(self._owner_id):
+                        rows.append(row)
         return rows[-self.MAX_STYLE:]
+
+    def _record_owner(self, message, raw):
+        if self._style_mode() not in ("me", "all"):
+            return
+        if getattr(message, "sender_id", None) != self._owner_id:
+            return
+        if not getattr(message, "out", False):
+            return
+        if raw.startswith((".", "!", "/", "🤖", "В этой группе включены")):
+            return
+        if getattr(message, "fwd_from", None) or getattr(message, "media", None):
+            return
+        gid, mid = self._chat(message), int(message.id)
+        if mid in self._sent.get(gid, []):
+            return
+        text = self._clean(raw)
+        if len(tokens(text)) < 2:
+            return
+        rows = self.get("own_corpus_v26", []) or []
+        if any(x["chat"] == gid and x["id"] == mid for x in rows):
+            return
+        rows.append({"chat": gid, "id": mid, "text": text})
+        self.set("own_corpus_v26", rows[-1500:])
+        self._style_changed()
+
+    def _model_path(self):
+        return Path.home() / ".local" / "share" / "nativeai" / str(self._owner_id) / "nektoteam.npz"
+
+    def _fingerprint(self):
+        material = {"mode": self._style_mode(),
+                    "texts": [x["text"] for x in self._style_rows()]}
+        return hashlib.sha256(json.dumps(material, ensure_ascii=False,
+                            separators=(",", ":")).encode("utf-8")).hexdigest()
+
+    def _delete_checkpoint(self):
+        try:
+            self._model_path().unlink()
+        except FileNotFoundError:
+            pass
+        except OSError as e:
+            self._file_error = type(e).__name__
+
+    def _save_checkpoint(self, model, fingerprint):
+        path = self._model_path()
+        path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+        tmp = None
+        try:
+            with tempfile.NamedTemporaryFile(dir=str(path.parent), prefix=".nai-", delete=False) as fh:
+                tmp = fh.name
+                np.savez_compressed(fh, fingerprint=np.array(fingerprint),
+                    words=np.array(model.words, dtype=np.str_), E=model.E,
+                    W1=model.W1, b1=model.b1, W2=model.W2, b2=model.b2,
+                    loss=np.array(model.loss), train_tokens=np.array(model.train_tokens))
+                fh.flush()
+                os.fsync(fh.fileno())
+            os.replace(tmp, str(path))
+            self._file_error = ""
+        finally:
+            if tmp and os.path.exists(tmp):
+                os.unlink(tmp)
+
+    def _load_checkpoint(self):
+        path = self._model_path()
+        if not path.is_file() or path.stat().st_size > 4 * 1024 * 1024:
+            return None
+        try:
+            with np.load(str(path), allow_pickle=False) as z:
+                if str(z["fingerprint"].item()) != self._fingerprint():
+                    return None
+                words = z["words"].tolist()
+                if not isinstance(words, list) or not 2 <= len(words) <= TinyLM.VOCAB:
+                    return None
+                if words[:2] != ["<unk>", "<eos>"] or len(set(words)) != len(words):
+                    return None
+                model = TinyLM.__new__(TinyLM)
+                model.rng = np.random.default_rng()
+                model.words = words
+                model.ids = {w:i for i,w in enumerate(words)}
+                n = len(words)
+                shapes = {"E": (n, TinyLM.EMBED),
+                          "W1": (TinyLM.WINDOW * TinyLM.EMBED, TinyLM.HIDDEN),
+                          "b1": (TinyLM.HIDDEN,), "W2": (TinyLM.HIDDEN, n), "b2": (n,)}
+                for key, shape in shapes.items():
+                    arr = np.asarray(z[key], dtype=np.float32)
+                    if arr.shape != shape or not np.isfinite(arr).all():
+                        return None
+                    setattr(model, key, arr)
+                model.loss = float(z["loss"].item())
+                model.train_tokens = int(z["train_tokens"].item())
+                return model
+        except Exception:
+            return None
+
+    async def _import_text(self, message):
+        if self._chat(message) != str(self._owner_id):
+            raise ValueError("Импорт выполняется только в Избранном")
+        reply = await message.get_reply_message()
+        if not reply or not getattr(reply, "file", None):
+            raise ValueError("Ответь .nai import на разрешённый .txt датасет")
+        name = getattr(reply.file, "name", "") or ""
+        if not name.lower().endswith(".txt") or (getattr(reply.file, "size", 0) or 0) > 262144:
+            raise ValueError("Нужен UTF-8 .txt до 256 КиБ")
+        raw = await reply.download_media(file=bytes)
+        if not raw or len(raw) > 262144:
+            raise ValueError("Пустой или слишком большой файл")
+        try:
+            content = raw.decode("utf-8-sig")
+        except UnicodeError:
+            raise ValueError("Нужна кодировка UTF-8")
+        lines = []
+        for line in content.splitlines():
+            clean = self._clean(line)
+            if len(tokens(clean)) >= 2:
+                lines.append(clean)
+        if not lines:
+            raise ValueError("Не найден текст для обучения")
+        old = self.get("imported_corpus_v26", []) or []
+        self.set("imported_corpus_v26", list(dict.fromkeys(old + lines))[-1500:])
+        self._style_changed()
+        return len(lines)
 
     def _style_changed(self, erase=False):
         self._style_revision += 1
@@ -159,6 +292,7 @@ class HardNativeAIMod(loader.Module):
         if erase:
             self._style_epoch += 1
             self._style_model = None
+            self._delete_checkpoint()
 
     async def _fit_style(self):
         async with self._train_lock:
@@ -166,12 +300,17 @@ class HardNativeAIMod(loader.Module):
                 return None
             revision, epoch = self._style_revision, self._style_epoch
             docs = [x["text"] for x in self._style_rows()]
+            fingerprint = self._fingerprint()
             if sum(len(tokens(x)) for x in docs) < 40:
                 return None
             model = await asyncio.get_running_loop().run_in_executor(None, TinyLM, docs, 260)
             if epoch != self._style_epoch or not self.get("train_all_enabled", False):
                 return None
             self._style_model = model
+            try:
+                self._save_checkpoint(model, fingerprint)
+            except OSError as e:
+                self._file_error = type(e).__name__
             if revision == self._style_revision:
                 self._style_dirty = False
             return model
@@ -279,7 +418,9 @@ class HardNativeAIMod(loader.Module):
         self.set("owner_style_v24", [])
         # No website corpus or v1 examples are used.
         self._dirty.update(k for k,v in self._groups().items() if v.get("enabled"))
-        self._style_dirty = bool(self.get("train_all_enabled", False) and self._style_rows())
+        if self.get("train_all_enabled", False):
+            self._style_model = self._load_checkpoint()
+        self._style_dirty = bool(self.get("train_all_enabled", False) and self._style_rows() and self._style_model is None)
         self._worker = asyncio.create_task(self._loop())
 
     async def on_unload(self):
@@ -479,6 +620,8 @@ class HardNativeAIMod(loader.Module):
         raw = (getattr(message, "raw_text", "") or "").strip()
         if not raw:
             return
+        if is_owner and self.get("train_all_enabled", False):
+            self._record_owner(message, raw)
         cmd, _, content = raw.partition(" ")
         cmd = cmd.lower()
         if cmd == "!aiglobal":
@@ -570,11 +713,21 @@ class HardNativeAIMod(loader.Module):
                     raise ValueError("Используй .nai chat on или .nai chat off")
                 self.set("chat_enabled", rest.lower() == "on")
                 await utils.answer(message, "✅ Ответы ИИ во всех группах: {}\nОбучение не изменено.".format(rest.upper()))
-            elif cmd == "train" and rest.lower() in ("all", "all off", "all clear"):
+            elif cmd == "import":
+                count = await self._import_text(message)
+                await utils.answer(message, "✅ Импортировано строк: {}. .nai train all".format(count))
+            elif cmd == "model":
+                path = self._model_path()
+                if not path.is_file():
+                    raise ValueError("Файл ещё не создан. .nai train all")
+                await self._client.send_file("me", str(path), caption="NativeAI: веса и словарь (NPZ). Храни приватно.")
+                await utils.answer(message, "✅ Файл отправлен в Избранное.")
+            elif cmd == "train" and rest.lower() in ("me", "others", "all", "all off", "all clear"):
                 if rest.lower() == "all off":
                     self.set("train_all_enabled", False)
                     self._style_epoch += 1
                     self._style_model = None
+                    self._delete_checkpoint()
                     await utils.answer(message, "✅ Общее обучение остановлено. Локальные группы не изменены.")
                 elif rest.lower() == "all clear":
                     self.set("train_all_enabled", False)
@@ -586,17 +739,25 @@ class HardNativeAIMod(loader.Module):
                     self._style_epoch += 1
                     self._style_model = None
                     self._style_dirty = False
-                    await utils.answer(message, "✅ Общие разрешения и модель сленга удалены. Локальные корпуса сохранены.")
+                    self.set("own_corpus_v26", [])
+                    self.set("imported_corpus_v26", [])
+                    self._delete_checkpoint()
+                    await utils.answer(message, "✅ Общая модель и импортированный/свой корпус удалены. Локальные корпуса сохранены.")
                 else:
-                    status = await utils.answer(message, "🧠 Обучаюсь на разговорной лексике участников из доступных корпусов...")
+                    mode = rest.lower()
+                    if self._style_mode() != mode:
+                        self.set("style_mode", mode)
+                        self._style_changed(erase=True)
+                    status = await utils.answer(message, "🧠 Обучение: {}. Собираю разрешённый корпус...".format(mode))
                     groups, errors, added, local, model = await self._train_all()
                     await utils.answer(status or message,
                         "✅ Общее обучение включено\nГрупп просмотрено: {}\n"
                         "Сообщений участников в группах: {}\nОбщий корпус сленга: {}\n"
                         "Локальных моделей: {}\nОшибок доступа: {}\nLoss: {}\n"
-                        "Для общей модели: !aiglobal в любой группе. ЛС не читаются.".format(
+                        "Для чужих диалогов: !aiglobal или разрешённый .txt.\nФайл: {}".format(
                             groups, added, len(self._style_rows()), local, errors,
-                            "{:.3f}".format(model.loss) if model else "мало данных"))
+                            "{:.3f}".format(model.loss) if model else "мало данных",
+                            "nektoteam.npz" if self._model_path().is_file() else (self._file_error or "пока нет")))
             elif cmd == "set":
                 target = self._group_id(rest)
                 title = await self._enable_group(target)
@@ -663,7 +824,7 @@ class HardNativeAIMod(loader.Module):
                         "ON" if self.get("train_all_enabled", False) else "OFF",
                         len(self._style_rows())))
             else:
-                await utils.answer(message, "🤖 <b>NektoTeam 2.5</b> — локальная нейросеть\n\n"
+                await utils.answer(message, "🤖 <b>NektoTeam 2.6</b> — локальная нейросеть\n\n"
                     "<code>.nai set -100...</code> — подключить группу по ID\n"
                     "<code>.nai unset ID</code> — отключить группу\n"
                     "<code>.nai groups</code> — список групп\n"
@@ -671,7 +832,11 @@ class HardNativeAIMod(loader.Module):
                     "<code>.nai auto on/off</code> — разговор без команды\n"
                     "<code>.nai train</code> — обучение вручную\n"
                     "<code>.nai chat on/off</code> — включить/выключить все ответы\n"
-                    "<code>.nai train all</code> — модели разговорной лексики участников\n"
+                    "<code>.nai train me</code> — свой стиль\n"
+                    "<code>.nai train others</code> — чужой стиль из разрешённого корпуса\n"
+                    "<code>.nai train all</code> — оба источника\n"
+                    "<code>.nai import</code> — импорт разрешённого TXT в Избранном\n"
+                    "<code>.nai model</code> — отправить NPZ в Избранное\n"
                     "<code>.nai train all off/clear</code> — остановить/очистить общий корпус\n"
                     "<code>.nai ask вопрос</code> — спросить\n"
                     "<code>.nai gen текст</code> — нейрогенерация\n"
