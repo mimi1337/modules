@@ -27,7 +27,9 @@ class PublicResolver(AbstractResolver):
         result = []
         for af, _, proto, _, address in records:
             ip = ipaddress.ip_address(address[0])
-            if not ip.is_global or ip.is_multicast or ip.is_reserved:
+            mapped = getattr(ip, "ipv4_mapped", None)
+            if (not ip.is_global or ip.is_multicast or ip.is_reserved
+                    or (mapped is not None and not mapped.is_global)):
                 raise ValueError("Локальные и специальные IP запрещены")
             result.append(dict(hostname=host, host=address[0], port=port,
                                family=af, proto=proto, flags=socket.AI_NUMERICHOST))
@@ -249,8 +251,8 @@ class HardNativeAIMod(loader.Module):
             self._models.pop(chat, None)
 
     def _documents(self, chat):
-        docs = [v["text"] for v in self._sites().values()]
-        docs += [v["question"] + ". " + v["answer"] for v in self._facts() if v["chat"] == chat]
+        docs = [v["question"] + ". " + v["answer"] for v in self._facts() if v["chat"] == chat]
+        docs += [v["text"] for v in self._sites().values()]
         return docs
 
     async def _train(self, chat):
