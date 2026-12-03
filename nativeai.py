@@ -8,6 +8,7 @@ import re
 import time
 
 import numpy as np
+from telethon import types
 from .. import loader, utils
 
 TOKEN = re.compile(r"[\w]+|[.!?,:;]", re.UNICODE)
@@ -97,7 +98,7 @@ class TinyLM:
 class HardNativeAIMod(loader.Module):
     """Своя нейросеть, которая учится на переписке группы без сторонних API."""
     strings = {"name": "NativeAI"}
-    VERSION = "2.0.0"
+    VERSION = "2.1.0"
     MAX_GROUP = 500
     MAX_GROUPS = 10
     NOTICE = (
@@ -130,6 +131,45 @@ class HardNativeAIMod(loader.Module):
 
     def _chat(self, message):
         return str(message.chat_id)
+
+    @staticmethod
+    def _group_id(value):
+        value = str(value or "").strip()
+        if not re.fullmatch(r"-100[0-9]{6,18}|-[0-9]{1,18}", value):
+            raise ValueError("Нужен отрицательный ID группы, например -1001234567890")
+        return str(int(value))
+
+    async def _enable_group(self, chat):
+        data = self._groups()
+        if chat not in data and len(data) >= self.MAX_GROUPS:
+            raise ValueError("Лимит 10 групп")
+        # Resolve through the logged-in Telegram account; only real group chats.
+        entity = await self._client.get_entity(int(chat))
+        if not (isinstance(entity, types.Chat) or
+                (isinstance(entity, types.Channel) and getattr(entity, "megagroup", False))):
+            raise ValueError("Указанный ID не является доступной группой")
+        if not data.get(chat, {}).get("enabled"):
+            # Publish the opt-in notice before activating collection.
+            await self._client.send_message(entity, self.NOTICE, parse_mode=None)
+            data = self._groups()
+            group = data.setdefault(chat, {"members": [], "messages": [], "auto": False})
+            group["enabled"] = True
+            self._save(data)
+            self._changed(chat)
+        self.set("selected_group", chat)
+        return getattr(entity, "title", None) or chat
+
+    def _disable_group(self, chat):
+        data = self._groups()
+        if chat not in data:
+            raise ValueError("Эта группа не подключена")
+        data[chat]["enabled"] = False
+        data[chat]["auto"] = False
+        self._save(data)
+        self._changed(chat, erase=True)
+        if self.get("selected_group", None) == chat:
+            self.set("selected_group", None)
+
 
     def _changed(self, chat, erase=False):
         self._revisions[chat] = self._revisions.get(chat, 0) + 1
@@ -362,34 +402,45 @@ class HardNativeAIMod(loader.Module):
 
     @loader.owner
     async def naicmd(self, message):
-        """enable / disable / auto on|off / train / ask / gen / stats / clear."""
+        """set ID / unset ID / groups / enable / disable / auto on|off / train / ask / stats."""
         raw = (utils.get_args_raw(message) or "").strip()
         cmd, _, rest = raw.partition(" ")
         cmd, rest = cmd.lower(), rest.strip()
-        chat = self._chat(message)
+        here = self._chat(message)
+        chat = here
         data = self._groups()
+        selected = self.get("selected_group", None)
+        # Remote management from Saved Messages or another unconfigured chat.
+        # Conversation retrieval and data deletion still operate in their own group.
+        if cmd in ("stats", "train", "auto", "disable") and not data.get(here, {}).get("enabled") and selected:
+            chat = selected
         group = data.get(chat, {})
         try:
-            if cmd == "enable":
+            if cmd == "set":
+                target = self._group_id(rest)
+                title = await self._enable_group(target)
+                await utils.answer(message, "✅ NativeAI: <b>{}</b>\nID: <code>{}</code>\n"
+                    "Группа подключена. !aijoin включает обучение на новых сообщениях участника.\n"
+                    "Управление: .nai stats / train / auto on".format(html.escape(title), target))
+            elif cmd == "unset":
+                target = self._group_id(rest) if rest else (selected or here)
+                self._disable_group(target)
+                await utils.answer(message, "✅ Группа <code>{}</code> отключена.".format(html.escape(target)))
+            elif cmd == "groups":
+                lines = ["🧠 <b>Группы NativeAI</b>"]
+                for gid, info in data.items():
+                    lines.append("<code>{}</code> · {} · сообщений: {}{}".format(
+                        html.escape(gid), "ON" if info.get("enabled") else "OFF",
+                        len(info.get("messages", [])), " · выбрана" if gid == selected else ""))
+                await utils.answer(message, "\n".join(lines) if data else "Группы не подключены. .nai set -100...")
+            elif cmd == "enable":
                 if not getattr(message, "is_group", False):
-                    raise ValueError("Выполни .nai enable в выбранной группе")
-                if chat not in data and len(data) >= self.MAX_GROUPS:
-                    raise ValueError("Лимит 10 групп")
-                if not group.get("enabled"):
-                    await message.respond(self.NOTICE, parse_mode=None)
-                    data = self._groups()
-                    group = data.setdefault(chat, {"members": [], "messages": [], "auto": False})
-                    group["enabled"] = True
-                    self._save(data)
-                    self._changed(chat)
-                await utils.answer(message, "✅ NativeAI включён. !aijoin — разрешение обучения на своих сообщениях.")
+                    raise ValueError("Выполни .nai enable в группе или .nai set -100...")
+                title = await self._enable_group(here)
+                await utils.answer(message, "✅ NativeAI включён в <b>{}</b>. !aijoin — разрешение обучения.".format(html.escape(title)))
             elif cmd == "disable":
-                if chat in data:
-                    data[chat]["enabled"] = False
-                    data[chat]["auto"] = False
-                    self._save(data)
-                    self._changed(chat, erase=True)
-                await utils.answer(message, "✅ Обучение и ответы остановлены.")
+                self._disable_group(chat)
+                await utils.answer(message, "✅ Обучение и ответы остановлены: <code>{}</code>".format(html.escape(chat)))
             elif cmd == "auto":
                 if not group.get("enabled") or rest not in ("on", "off"):
                     raise ValueError("Сначала .nai enable, затем .nai auto on/off")
@@ -410,22 +461,27 @@ class HardNativeAIMod(loader.Module):
             elif cmd == "clear":
                 data.pop(chat, None)
                 self._save(data)
+                if self.get("selected_group", None) == chat:
+                    self.set("selected_group", None)
                 self._changed(chat, erase=True)
                 await utils.answer(message, "✅ Корпус, разрешения и модель этой группы удалены.")
             elif cmd == "stats":
                 model = self._models.get(chat)
                 messages = group.get("messages", [])
-                await utils.answer(message, "🧠 NativeAI {}\nГруппа: {}\nУчастников: {}\n"
+                await utils.answer(message, "🧠 NativeAI {}\nГруппа: {} · {}\nУчастников: {}\n"
                     "Сообщений: {}/{}\nТокенов: {}\nАвтоответы: {}\nОбучение: {}\nLoss: {}".format(
-                        self.VERSION, "ON" if group.get("enabled") else "OFF",
+                        self.VERSION, chat, "ON" if group.get("enabled") else "OFF",
                         len(group.get("members", [])), len(messages), self.MAX_GROUP,
                         sum(len(tokens(x["text"])) for x in messages),
                         "ON" if group.get("auto") else "OFF",
                         "нужны новые данные" if model is None else "модель в RAM",
                         "{:.3f}".format(model.loss) if model else "—"))
             else:
-                await utils.answer(message, "🤖 <b>NativeAI 2.0</b> — локальная нейросеть\n\n"
-                    "<code>.nai enable</code> — включить в группе\n"
+                await utils.answer(message, "🤖 <b>NativeAI 2.1</b> — локальная нейросеть\n\n"
+                    "<code>.nai set -100...</code> — подключить группу по ID\n"
+                    "<code>.nai unset ID</code> — отключить группу\n"
+                    "<code>.nai groups</code> — список групп\n"
+                    "<code>.nai enable</code> — включить в текущей группе\n"
                     "<code>.nai auto on/off</code> — разговор без команды\n"
                     "<code>.nai train</code> — обучение вручную\n"
                     "<code>.nai ask вопрос</code> — спросить\n"
