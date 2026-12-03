@@ -1,9 +1,11 @@
 # meta developer: @hardst1ly
-"""LiveClock for Hikka — local time in your Telegram last name."""
+"""LiveClock — Telegram profile clock with live server diagnostics."""
 import asyncio
+import html
+import re
 from datetime import datetime, timedelta, timezone
 
-from telethon import functions, errors
+from telethon import functions, types, errors
 from .. import loader, utils
 
 
@@ -11,10 +13,11 @@ from .. import loader, utils
 class HardLiveClockMod(loader.Module):
     """Часы [ЧЧ:ММ] в фамилии Telegram."""
     strings = {"name": "LiveClock"}
+    VERSION = "1.1.0"
 
     def __init__(self):
         self.config = loader.ModuleConfig(
-            loader.ConfigValue("utc_offset", 5, "Смещение UTC в часах. Казахстан: +5."),
+            loader.ConfigValue("utc_offset", 5, "Смещение UTC. Казахстан: +5."),
         )
         self._task = None
         self._lock = asyncio.Lock()
@@ -23,35 +26,71 @@ class HardLiveClockMod(loader.Module):
     def _stamp(self):
         offset = float(self.config["utc_offset"])
         if not -12 <= offset <= 14:
-            raise ValueError("UTC offset должен быть между -12 и 14.")
-        local = datetime.now(timezone(timedelta(hours=offset)))
-        return local.strftime("[%H:%M]")
+            raise ValueError("UTC offset вне диапазона")
+        return datetime.now(timezone(timedelta(hours=offset))).strftime("[%H:%M]")
+
+    async def _profile(self):
+        # Explicit MTProto request, not an entity cached by the Telegram client.
+        users = await asyncio.wait_for(
+            self._client(functions.users.GetUsersRequest([types.InputUserSelf()]),
+                         flood_sleep_threshold=0), timeout=25)
+        if not users:
+            raise RuntimeError("Telegram не вернул профиль")
+        return users[0].last_name or ""
+
+    async def _write(self, name):
+        await asyncio.wait_for(
+            self._client(functions.account.UpdateProfileRequest(last_name=name),
+                         flood_sleep_threshold=0), timeout=25)
+
+    def _base(self):
+        return self.get("original", "") or ""
+
+    def _target(self):
+        base = self._base()
+        return (base[:56] + " " if base else "") + self._stamp()
+
+    def _is_ours(self, current):
+        base = self._base()
+        return (current == base or current == self.get("last", base)
+                or bool(re.fullmatch(
+                    re.escape(base[:56] + " " if base else "") + r"\[\d{2}:\d{2}\]",
+                    current)))
 
     async def client_ready(self):
-        self._task = asyncio.create_task(self._loop())
+        self._start()
+
+    def _start(self):
+        if self._task is None or self._task.done():
+            self._task = asyncio.create_task(self._loop())
 
     async def on_unload(self):
         if self._task:
             self._task.cancel()
             await asyncio.gather(self._task, return_exceptions=True)
+            self._task = None
+
+    def _flood(self, e):
+        self._blocked = asyncio.get_running_loop().time() + e.seconds + 1
+        self.set("error", "Telegram FloodWait: {} сек.".format(e.seconds))
 
     async def _tick(self):
         if not self.get("enabled", False):
             return
         if asyncio.get_running_loop().time() < self._blocked:
             return
-        current = (await self._client.get_me()).last_name or ""
-        base = self.get("original", "")
-        last = self.get("last", base)
-        if current not in (base, last):
-            self.set("enabled", False)
-            self.set("error", "Фамилия изменена вручную. Часы остановлены.")
+        target = self._target()
+        if self.get("last", None) == target:
             return
-        stamp = self._stamp()
-        target = (base[:24] + " " if base else "") + stamp
+        current = await self._profile()
+        if not self._is_ours(current):
+            self.set("enabled", False)
+            self.set("error", "Фамилия изменена вручную. Часы приостановлены.")
+            return
         if current != target:
-            await self._client(functions.account.UpdateProfileRequest(last_name=target))
+            await self._write(target)
         self.set("last", target)
+        self.set("last_success", datetime.now(timezone.utc).isoformat())
         self.set("error", "")
 
     async def _loop(self):
@@ -62,50 +101,55 @@ class HardLiveClockMod(loader.Module):
             except asyncio.CancelledError:
                 raise
             except errors.FloodWaitError as e:
-                self._blocked = asyncio.get_running_loop().time() + e.seconds + 5
-                self.set("error", "Telegram FloodWait: {} сек.".format(e.seconds))
+                self._flood(e)
             except Exception as e:
-                self.set("error", type(e).__name__)
-            await asyncio.sleep(max(5, 60 - datetime.now().second))
+                self.set("error", "{}: {}".format(type(e).__name__, str(e)[:150]))
+            # Check frequently, but write only once for each new minute.
+            await asyncio.sleep(3)
 
     @loader.owner
     async def clockcmd(self, message):
-        """on/off/status — включить часы, отключить или проверить."""
+        """on/off/status — включить/выключить/диагностика."""
         action = (utils.get_args_raw(message) or "status").strip().lower()
+        self._start()
         try:
             async with self._lock:
                 if action == "on":
                     if not self.get("enabled", False):
-                        self._stamp()
-                        current = (await self._client.get_me()).last_name or ""
-                        self.set("original", current)
-                        self.set("last", current)
+                        current = await self._profile()
+                        if not self._is_ours(current):
+                            current = re.sub(r"(?:^|\s)\[\d{2}:\d{2}\]$", "", current).rstrip()
+                            self.set("original", current)
+                        self.set("last", None)
                         self.set("enabled", True)
-                    try:
-                        await self._tick()
-                    except errors.FloodWaitError as e:
-                        self._blocked = asyncio.get_running_loop().time() + e.seconds + 5
-                        self.set("error", "FloodWait: {} сек.".format(e.seconds))
-                        await utils.answer(message, "⚠️ Часы включены, Telegram ограничил обновление.")
-                        return
-                    await utils.answer(message, "🕒 LiveClock: " + self._stamp())
+                    await self._tick()
+                    await utils.answer(message, "🕒 LiveClock {} включён. {}".format(
+                        self.VERSION, html.escape(self.get("error", "") or self.get("last", "") or "")))
                 elif action == "off":
                     self.set("enabled", False)
-                    current = (await self._client.get_me()).last_name or ""
-                    if current == self.get("last", None):
-                        await self._client(functions.account.UpdateProfileRequest(
-                            last_name=self.get("original", "")
-                        ))
+                    current = await self._profile()
+                    if self._is_ours(current) and current != self._base():
+                        await self._write(self._base())
+                    self.set("last", None)
                     self.set("error", "")
                     await utils.answer(message, "✅ Часы выключены.")
                 elif action == "status":
-                    await utils.answer(message, "🕒 <b>LiveClock</b> {}\n{}{}".format(
-                        self._stamp(), "Включён" if self.get("enabled", False) else "Выключен",
-                        "\n⚠️ " + self.get("error", "") if self.get("error", "") else ""
-                    ))
+                    current = await self._profile()
+                    wait = max(0, int(self._blocked - asyncio.get_running_loop().time()))
+                    await utils.answer(message, "🕒 <b>LiveClock {}</b>\n"
+                        "Время: {}\nФамилия на сервере: <code>{}</code>\n"
+                        "Режим: {}\nФоновая задача: {}\nПоследняя запись UTC: {}\n"
+                        "Ограничение Telegram: {} сек.\nОшибка: {}".format(
+                            self.VERSION, self._stamp(), html.escape(current),
+                            "ON" if self.get("enabled", False) else "OFF",
+                            "работает" if self._task and not self._task.done() else "остановлена",
+                            html.escape(self.get("last_success", "ещё нет")),
+                            wait, html.escape(self.get("error", "") or "нет")))
                 else:
                     await utils.answer(message, "Используй .clock on / off / status")
         except errors.FloodWaitError as e:
-            await utils.answer(message, "⚠️ FloodWait {} сек. Повтори позже.".format(e.seconds))
+            self._flood(e)
+            await utils.answer(message, "⚠️ Telegram ограничил обновление на {} сек.".format(e.seconds))
         except Exception as e:
-            await utils.answer(message, "❌ LiveClock: " + type(e).__name__)
+            self.set("error", "{}: {}".format(type(e).__name__, str(e)[:150]))
+            await utils.answer(message, "❌ " + html.escape(self.get("error")))
