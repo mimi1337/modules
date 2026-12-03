@@ -1,72 +1,14 @@
 # meta developer: @hardst1ly
-# requires: aiohttp numpy
-"""NativeAI: small trainable neural language model from scratch, no LLM API."""
-
+# requires: numpy
+"""NativeAI — a locally trained neural model learning from opted-in group messages."""
 import asyncio
 import collections
 import html
-import ipaddress
 import re
-import socket
 import time
-import uuid
-from html.parser import HTMLParser
-from urllib.parse import urljoin, urlsplit
 
-import aiohttp
 import numpy as np
-from aiohttp.abc import AbstractResolver
 from .. import loader, utils
-
-
-class PublicResolver(AbstractResolver):
-    async def resolve(self, host, port=0, family=socket.AF_INET):
-        records = await asyncio.get_running_loop().getaddrinfo(
-            host, port, family=family, type=socket.SOCK_STREAM
-        )
-        result = []
-        for af, _, proto, _, address in records:
-            ip = ipaddress.ip_address(address[0])
-            mapped = getattr(ip, "ipv4_mapped", None)
-            if (not ip.is_global or ip.is_multicast or ip.is_reserved
-                    or (mapped is not None and not mapped.is_global)):
-                raise ValueError("Локальные и специальные IP запрещены")
-            result.append(dict(hostname=host, host=address[0], port=port,
-                               family=af, proto=proto, flags=socket.AI_NUMERICHOST))
-        if not result:
-            raise ValueError("Нет публичного IP")
-        return result
-
-    async def close(self):
-        pass
-
-
-class TextPage(HTMLParser):
-    def __init__(self):
-        super().__init__(convert_charrefs=True)
-        self.skip = []
-        self.parts = []
-
-    def handle_starttag(self, tag, attrs):
-        if tag in ("script", "style", "noscript", "head", "svg", "template"):
-            self.skip.append(tag)
-        elif not self.skip and tag in ("p", "br", "div", "li", "h1", "h2", "h3", "article", "section"):
-            self.parts.append("\n")
-
-    def handle_endtag(self, tag):
-        if self.skip and self.skip[-1] == tag:
-            self.skip.pop()
-        elif not self.skip and tag in ("p", "div", "li", "article", "section"):
-            self.parts.append("\n")
-
-    def handle_data(self, data):
-        if not self.skip:
-            self.parts.append(data)
-
-    def text(self):
-        return "\n".join(x for x in
-                         (" ".join(line.split()) for line in "".join(self.parts).splitlines()) if x)
-
 
 TOKEN = re.compile(r"[\w]+|[.!?,:;]", re.UNICODE)
 
@@ -153,308 +95,348 @@ class TinyLM:
 
 @loader.tds
 class HardNativeAIMod(loader.Module):
-    """Локальный обучаемый ИИ: сайты, примеры диалога, собственная нейросеть NumPy."""
+    """Своя нейросеть, которая учится на переписке группы без сторонних API."""
     strings = {"name": "NativeAI"}
-    VERSION = "1.0.0"
-    MAX_SITES = 12
-    MAX_FACTS = 150
+    VERSION = "2.0.0"
+    MAX_GROUP = 500
+    MAX_GROUPS = 10
     NOTICE = (
-        "🤖 NativeAI включён владельцем аккаунта. Это локальный экспериментальный ИИ. "
-        "Обращение: !ai вопрос. Для добровольного обучения: !ailearn вопрос | ответ. "
-        "Добавляйте только несекретные данные; ответы могут использоваться в этом чате. "
-        "Удалить свои примеры: !aiforget. Обычные сообщения не сохраняются."
+        "🤖 NativeAI — экспериментальная локальная нейросеть. "
+        "Она учится на новых обычных сообщениях тех, кто добровольно включил обучение. "
+        "Напишите !aijoin один раз, чтобы разрешить обучение на своих сообщениях. "
+        "!aileave — выключить обучение и удалить свои данные. "
+        "Для общения напишите !ai вопрос или ответьте на сообщение ИИ. "
+        "Не отправляйте секретные или личные данные. Ответы могут быть ошибочными."
     )
 
     def __init__(self):
         self._models = {}
-        self._lock = asyncio.Lock()
+        self._tasks = {}
+        self._revisions = {}
+        self._epochs = {}
+        self._dirty = set()
         self._last = {}
         self._busy = set()
+        self._sent = {}
+        self._worker = None
+        self._train_lock = asyncio.Lock()
 
-    def _sites(self):
-        return self.get("sites", {}) or {}
+    def _groups(self):
+        value = self.get("group_corpus_v2", {})
+        return value if isinstance(value, dict) else {}
 
-    def _facts(self):
-        return self.get("facts", []) or []
-
-    def _chats(self):
-        return self.get("chats", []) or []
+    def _save(self, data):
+        self.set("group_corpus_v2", data)
 
     def _chat(self, message):
         return str(message.chat_id)
 
-    @staticmethod
-    def _id():
-        return uuid.uuid4().hex[:8]
-
-    @staticmethod
-    def _safe_url(value):
-        u = urlsplit(value.strip())
-        if (u.scheme not in ("http", "https") or not u.hostname or
-                u.username is not None or u.password is not None or
-                u.port not in (None, 80 if u.scheme == "http" else 443)):
-            raise ValueError("Нужен публичный HTTP(S) URL без логина и нестандартного порта")
-        host = u.hostname.rstrip(".").lower()
-        if host == "localhost" or host.endswith((".local", ".localhost", ".internal")):
-            raise ValueError("Локальный адрес запрещён")
-        try:
-            ipaddress.ip_address(host)
-        except ValueError:
-            pass
-        else:
-            raise ValueError("Используй публичное доменное имя, а не IP")
-        return u._replace(fragment="").geturl()
-
-    async def _read(self, url):
-        connector = aiohttp.TCPConnector(
-            resolver=PublicResolver(), use_dns_cache=False, family=socket.AF_UNSPEC
-        )
-        async with aiohttp.ClientSession(connector=connector, trust_env=False,
-                                         timeout=aiohttp.ClientTimeout(total=25)) as session:
-            for i in range(4):
-                url = self._safe_url(url)
-                async with session.get(url, allow_redirects=False) as resp:
-                    if resp.status in (301, 302, 303, 307, 308):
-                        loc = resp.headers.get("Location")
-                        if not loc or i == 3:
-                            raise ValueError("Слишком много редиректов")
-                        url = urljoin(url, loc)
-                        continue
-                    if resp.status != 200:
-                        raise ValueError("HTTP {}".format(resp.status))
-                    kind = resp.content_type
-                    if kind not in ("text/plain", "text/html", "application/xhtml+xml"):
-                        raise ValueError("Нужна текстовая или HTML-страница")
-                    body = bytearray()
-                    async for part in resp.content.iter_chunked(16384):
-                        body.extend(part)
-                        if len(body) > 524288:
-                            raise ValueError("Страница превышает 512 КиБ")
-                    try:
-                        content = body.decode(resp.charset or "utf-8", errors="replace")
-                    except LookupError:
-                        content = body.decode("utf-8", errors="replace")
-                    if kind != "text/plain":
-                        parser = TextPage()
-                        parser.feed(content)
-                        content = parser.text()
-                    content = content.strip()[:24000]
-                    if len(tokens(content)) < 40:
-                        raise ValueError("Слишком мало текста; JavaScript не исполняется")
-                    return urlsplit(url)._replace(query="", fragment="").geturl()[:300], content
-        raise ValueError("Страница недоступна")
-
-    def _invalidate(self, chat=None):
-        if chat is None:
-            self._models.clear()
-        else:
+    def _changed(self, chat, erase=False):
+        self._revisions[chat] = self._revisions.get(chat, 0) + 1
+        self._dirty.add(chat)
+        if erase:
+            self._epochs[chat] = self._epochs.get(chat, 0) + 1
             self._models.pop(chat, None)
 
-    def _documents(self, chat):
-        docs = [v["question"] + ". " + v["answer"] for v in self._facts() if v["chat"] == chat]
-        docs += [v["text"] for v in self._sites().values()]
-        return docs
+    async def client_ready(self):
+        # No website corpus or v1 examples are used.
+        self._dirty.update(k for k,v in self._groups().items() if v.get("enabled"))
+        self._worker = asyncio.create_task(self._loop())
 
-    async def _train(self, chat):
-        async with self._lock:
-            docs = self._documents(chat)
-            model = await asyncio.get_running_loop().run_in_executor(None, TinyLM, docs)
-            if docs != self._documents(chat):
-                raise ValueError("База изменилась во время обучения, повтори .nai train")
-            self._models[chat] = model
-            while len(self._models) > 4:
-                self._models.pop(next(iter(self._models)), None)
-            return model
+    async def on_unload(self):
+        if self._worker:
+            self._worker.cancel()
+            await asyncio.gather(self._worker, return_exceptions=True)
+        tasks = list(self._tasks.values())
+        for task in tasks:
+            task.cancel()
+        if tasks:
+            await asyncio.gather(*tasks, return_exceptions=True)
 
     @staticmethod
-    def _match(a, b):
-        x = set(tokens(a)) - {".", ",", "?", "!", "что", "как", "это", "где", "the", "is"}
-        y = set(tokens(b))
+    def _clean(text):
+        text = re.sub(r"https?://\S+", "", text)
+        text = re.sub(r"(?i)\b[\w.+-]+@[\w.-]+\.[a-z]{2,}\b", "", text)
+        text = re.sub(r"\+?\d[\d\s().-]{8,}\d", "", text)
+        return " ".join(text.split())[:400].strip()
+
+    def _record(self, message, raw):
+        chat, user = self._chat(message), str(message.sender_id)
+        data = self._groups()
+        group = data.get(chat)
+        if not group or not group.get("enabled") or user not in group.get("members", []):
+            return
+        if raw.startswith(("!", ".", "/", "🤖")) or getattr(message, "fwd_from", None):
+            return
+        if getattr(message, "media", None):
+            return
+        clean = self._clean(raw)
+        if len(tokens(clean)) < 2:
+            return
+        history = group.setdefault("messages", [])
+        mid = int(message.id)
+        if any(x["id"] == mid for x in history):
+            return
+        reply_id = getattr(message, "reply_to_msg_id", None)
+        history.append({"id": mid, "user": user, "text": clean,
+                        "reply": int(reply_id) if reply_id else None})
+        if len(history) > self.MAX_GROUP:
+            del history[:-self.MAX_GROUP]
+            # Eviction must also invalidate weights trained on dropped messages.
+            self._changed(chat, erase=True)
+        else:
+            self._changed(chat)
+        self._save(data)
+
+    def _join(self, message):
+        chat, user = self._chat(message), str(message.sender_id)
+        data = self._groups()
+        group = data.get(chat)
+        if not group or not group.get("enabled"):
+            raise ValueError("ИИ ещё не включён в группе")
+        members = group.setdefault("members", [])
+        if user not in members:
+            members.append(user)
+            self._save(data)
+
+    def _forget(self, message):
+        chat, user = self._chat(message), str(message.sender_id)
+        data = self._groups()
+        group = data.get(chat)
+        if not group:
+            return 0
+        old = group.get("messages", [])
+        group["messages"] = [x for x in old if x["user"] != user]
+        group["members"] = [x for x in group.get("members", []) if x != user]
+        self._save(data)
+        self._changed(chat, erase=True)
+        return len(old) - len(group["messages"])
+
+    def _documents(self, chat):
+        group = self._groups().get(chat, {})
+        messages = group.get("messages", [])
+        by_id = {x["id"]: x for x in messages}
+        docs = []
+        for x in messages:
+            parent = by_id.get(x.get("reply"))
+            if parent:
+                docs.append(parent["text"] + " " + x["text"])
+            else:
+                docs.append(x["text"])
+        return docs
+
+    async def _fit(self, chat):
+        async with self._train_lock:
+            revision = self._revisions.get(chat, 0)
+            epoch = self._epochs.get(chat, 0)
+            docs = self._documents(chat)
+            if sum(len(tokens(doc)) for doc in docs) < 40:
+                raise ValueError("Мало данных — нужно хотя бы 40 токенов сообщений")
+            model = await asyncio.get_running_loop().run_in_executor(None, TinyLM, docs, 260)
+            group = self._groups().get(chat, {})
+            if not group.get("enabled") or epoch != self._epochs.get(chat, 0):
+                raise ValueError("Данные удалены или обучение отключено; результат отброшен")
+            self._models[chat] = model
+            if revision == self._revisions.get(chat, 0):
+                self._dirty.discard(chat)
+            return model
+
+    async def _train(self, chat):
+        task = self._tasks.get(chat)
+        if task is None or task.done():
+            task = asyncio.create_task(self._fit(chat))
+            self._tasks[chat] = task
+        return await asyncio.shield(task)
+
+    async def _loop(self):
+        while True:
+            try:
+                await asyncio.sleep(60)
+                for chat in list(self._dirty):
+                    if not self._groups().get(chat, {}).get("enabled"):
+                        self._dirty.discard(chat)
+                        continue
+                    try:
+                        await self._train(chat)
+                    except asyncio.CancelledError:
+                        raise
+                    except Exception:
+                        # A short corpus is normal while the group gathers text.
+                        pass
+            except asyncio.CancelledError:
+                raise
+            except Exception:
+                await asyncio.sleep(10)
+
+    @staticmethod
+    def _similarity(a, b):
+        stop = {"что", "как", "это", "где", "и", "в", "на", "а", "у", "ты", "я"}
+        x = {w for w in tokens(a) if len(w) > 1} - stop
+        y = {w for w in tokens(b) if len(w) > 1} - stop
         if not x or not y:
             return 0.0
-        return len(x & y) / len(x)
+        return len(x & y) / len(x | y)
 
-    def _retrieve(self, chat, question):
-        best = (0.0, None, None)
-        for item in self._facts():
-            if item["chat"] != chat:
+    def _example(self, chat, question):
+        # Learn from naturally occurring reply pairs; no hand-written Q/A needed.
+        messages = self._groups().get(chat, {}).get("messages", [])
+        by_id = {x["id"]: x for x in messages}
+        best = (0.45, None)
+        for x in messages:
+            parent = by_id.get(x.get("reply"))
+            if parent is None:
                 continue
-            score = self._match(question, item["question"])
-            if score >= 0.6 and score > best[0]:
-                best = (score, item["answer"], "пример " + item["id"])
-        if best[1]:
-            return best[1], best[2]
-        for sid, item in self._sites().items():
-            for line in re.split(r"\n+|(?<=[.!?])\s+", item["text"]):
-                if len(line) < 20:
-                    continue
-                score = self._match(question, line)
-                if score > best[0] and score >= 0.5:
-                    best = (score, line[:850], "сайт " + sid)
-        return best[1], best[2]
+            score = self._similarity(question, parent["text"])
+            if score > best[0]:
+                best = (score, x["text"])
+        return best[1]
 
-    async def _answer(self, message, question, force_generate=False):
-        chat = self._chat(message)
-        question = question.strip()[:1000]
-        if not question:
+    async def _answer(self, chat, prompt, generate=False):
+        prompt = self._clean(prompt)
+        if not prompt:
             raise ValueError("Напиши вопрос")
-        if not force_generate:
-            answer, source = self._retrieve(chat, question)
-            if answer:
-                return "🤖 NativeAI\n" + answer + "\nИсточник: " + source
+        if not generate:
+            example = self._example(chat, prompt)
+            if example:
+                return "🤖 NativeAI · пример из этой группы:\n" + example
         model = self._models.get(chat)
         if model is None:
             try:
                 model = await self._train(chat)
-            except ValueError:
-                return "🤖 NativeAI: пока мало обучающих данных. Добавь сайт или примеры."
-        generated = model.generate(question)
-        if not generated:
-            return "🤖 NativeAI: пока не могу сформировать ответ."
-        return "🤖 NativeAI · экспериментальная генерация\n" + generated + "\n(Не проверенный факт.)"
-
-    def _learn(self, message, raw):
-        q, sep, a = raw.partition("|")
-        q, a = q.strip(), a.strip()
-        if not sep or not q or not a or len(q) > 500 or len(a) > 1200:
-            raise ValueError("Формат: вопрос | ответ (до 500 / 1200 символов)")
-        facts = self._facts()
-        if len(facts) >= self.MAX_FACTS:
-            raise ValueError("База примеров заполнена")
-        chat = self._chat(message)
-        facts.append(dict(id=self._id(), chat=chat, user=str(message.sender_id),
-                          question=q, answer=a))
-        self.set("facts", facts)
-        self._invalidate(chat)
-
-    def _forget(self, message):
-        chat, user = self._chat(message), str(message.sender_id)
-        facts = self._facts()
-        remaining = [v for v in facts if not (v["chat"] == chat and v["user"] == user)]
-        self.set("facts", remaining)
-        self._invalidate(chat)
-        return len(facts) - len(remaining)
+            except ValueError as e:
+                return "🤖 NativeAI: " + str(e)
+        text = model.generate(prompt, limit=24)
+        return ("🤖 NativeAI · экспериментальный ответ:\n" + text
+                if text else "🤖 NativeAI: пока не могу ответить.")
 
     async def watcher(self, message):
-        # Only explicitly enabled group chats; only direct commands, no passive logging.
-        if not getattr(message, "is_group", False) or getattr(message, "out", False):
+        if not getattr(message, "is_group", False) or not getattr(message, "sender_id", None):
             return
         chat = self._chat(message)
-        if chat not in self._chats() or not getattr(message, "sender_id", None):
+        group = self._groups().get(chat, {})
+        if not group.get("enabled"):
             return
         raw = (getattr(message, "raw_text", "") or "").strip()
         if not raw:
             return
-        command, _, content = raw.partition(" ")
-        command = command.lower()
-        if command not in ("!ai", "!ailearn", "!aiforget"):
+        cmd, _, content = raw.partition(" ")
+        cmd = cmd.lower()
+        if cmd == "!aijoin":
+            self._join(message)
+            await message.reply("🤖 Обучение на твоих новых сообщениях включено. !aileave — удалить их.", parse_mode=None)
             return
-        if command == "!aiforget":
-            count = self._forget(message)
-            await message.reply("🤖 NativeAI: удалено примеров: {}".format(count), parse_mode=None)
+        if cmd in ("!aileave", "!aiforget"):
+            n = self._forget(message)
+            await message.reply("🤖 Обучение на твоих сообщениях отключено. Удалено: {}".format(n), parse_mode=None)
             return
-        if chat in self._busy or time.monotonic() - self._last.get(chat, -100) < 8:
+        self._record(message, raw)
+        if getattr(message, "out", False):
+            return
+        replied_to = getattr(message, "reply_to_msg_id", None)
+        addressed = cmd == "!ai" or bool(replied_to and replied_to in self._sent.get(chat, []))
+        auto = group.get("auto", False)
+        if not addressed:
+            if not auto or str(message.sender_id) not in group.get("members", []):
+                return
+            if raw.startswith(("!", ".", "/", "🤖")) or len(tokens(raw)) < 3:
+                return
+        cooldown = 60 if not addressed else 8
+        if chat in self._busy or time.monotonic() - self._last.get(chat, -100) < cooldown:
             return
         self._busy.add(chat)
         self._last[chat] = time.monotonic()
         try:
-            if command == "!ailearn":
-                self._learn(message, content)
-                reply = "🤖 NativeAI: пример сохранён. Память обновлена."
-            else:
-                reply = await self._answer(message, content)
-            await message.reply(reply[:3500], parse_mode=None, link_preview=False)
-        except ValueError as exc:
-            await message.reply("🤖 NativeAI: " + str(exc)[:180], parse_mode=None)
+            reply = await self._answer(chat, content if cmd == "!ai" else raw)
+            if not self._groups().get(chat, {}).get("enabled"):
+                return
+            sent = await message.reply(reply[:2000], parse_mode=None, link_preview=False)
+            cache = self._sent.setdefault(chat, [])
+            cache.append(sent.id)
+            del cache[:-40]
+        except asyncio.CancelledError:
+            raise
+        except Exception:
+            return
         finally:
             self._busy.discard(chat)
 
     @loader.owner
     async def naicmd(self, message):
-        """add URL / train / ask / gen / teach / enable / disable / stats / sites / drop / forget."""
+        """enable / disable / auto on|off / train / ask / gen / stats / clear."""
         raw = (utils.get_args_raw(message) or "").strip()
-        action, _, rest = raw.partition(" ")
-        action, rest = action.lower(), rest.strip()
+        cmd, _, rest = raw.partition(" ")
+        cmd, rest = cmd.lower(), rest.strip()
         chat = self._chat(message)
+        data = self._groups()
+        group = data.get(chat, {})
         try:
-            if action == "add":
-                sites = self._sites()
-                if len(sites) >= self.MAX_SITES:
-                    raise ValueError("Лимит 12 сайтов. Удали старый .nai drop ID")
-                url, text = await self._read(rest)
-                sites = self._sites()
-                if len(sites) >= self.MAX_SITES:
-                    raise ValueError("Лимит сайтов")
-                sid = self._id()
-                sites[sid] = {"url": url, "text": text}
-                self.set("sites", sites)
-                self._invalidate()
-                await utils.answer(message, "✅ Сайт сохранён <code>{}</code> · {} токенов. "
-                                   "Для обучения: <code>.nai train</code>".format(sid, len(tokens(text))))
-            elif action == "train":
-                model = await self._train(chat)
-                await utils.answer(message, "🧠 Нейросеть обучена\nТокенов: {}\nСловарь: {}\n"
-                                   "Train loss: {:.3f}\nAPI: нет".format(
-                                       model.train_tokens, len(model.words), model.loss))
-            elif action in ("ask", "gen"):
-                result = await self._answer(message, rest, action == "gen")
-                await utils.answer(message, html.escape(result))
-            elif action == "teach":
-                self._learn(message, rest)
-                await utils.answer(message, "✅ Пример сохранён для этого чата.")
-            elif action == "enable":
+            if cmd == "enable":
                 if not getattr(message, "is_group", False):
-                    raise ValueError("Включай только в нужной группе")
-                if chat not in self._chats():
+                    raise ValueError("Выполни .nai enable в выбранной группе")
+                if chat not in data and len(data) >= self.MAX_GROUPS:
+                    raise ValueError("Лимит 10 групп")
+                if not group.get("enabled"):
                     await message.respond(self.NOTICE, parse_mode=None)
-                    self.set("chats", self._chats() + [chat])
-                await utils.answer(message, "✅ NativeAI включён в этой группе.")
-            elif action == "disable":
-                self.set("chats", [x for x in self._chats() if x != chat])
-                self._invalidate(chat)
-                await utils.answer(message, "✅ Ответы в группе отключены.")
-            elif action == "forget":
-                await utils.answer(message, "✅ Удалено твоих примеров: {}".format(self._forget(message)))
-            elif action == "clear":
-                self.set("facts", [x for x in self._facts() if x["chat"] != chat])
-                self._invalidate(chat)
-                await utils.answer(message, "✅ Все примеры этого чата удалены.")
-            elif action == "drop":
-                sites = self._sites()
-                if rest not in sites:
-                    raise ValueError("Нет такого ID. .nai sites")
-                sites.pop(rest)
-                self.set("sites", sites)
-                self._invalidate()
-                await utils.answer(message, "✅ Сайт удалён.")
-            elif action == "sites":
-                lines = ["📚 <b>Сайты NativeAI</b>"]
-                lines += ["<code>{}</code> {}".format(k, html.escape(v["url"]))
-                          for k, v in self._sites().items()]
-                await utils.answer(message, "\n".join(lines)[:3800])
-            elif action == "stats":
+                    data = self._groups()
+                    group = data.setdefault(chat, {"members": [], "messages": [], "auto": False})
+                    group["enabled"] = True
+                    self._save(data)
+                    self._changed(chat)
+                await utils.answer(message, "✅ NativeAI включён. !aijoin — разрешение обучения на своих сообщениях.")
+            elif cmd == "disable":
+                if chat in data:
+                    data[chat]["enabled"] = False
+                    data[chat]["auto"] = False
+                    self._save(data)
+                    self._changed(chat, erase=True)
+                await utils.answer(message, "✅ Обучение и ответы остановлены.")
+            elif cmd == "auto":
+                if not group.get("enabled") or rest not in ("on", "off"):
+                    raise ValueError("Сначала .nai enable, затем .nai auto on/off")
+                group["auto"] = rest == "on"
+                self._save(data)
+                await utils.answer(message, "✅ Автоответы: " + rest.upper() + ". Не чаще раза в минуту.")
+            elif cmd in ("train", "ask", "gen"):
+                if not group.get("enabled"):
+                    raise ValueError("Включи ИИ в группе: .nai enable")
+                if cmd == "train":
+                    model = await self._train(chat)
+                    await utils.answer(message, "🧠 Обучено локально\nТокенов: {}\nСловарь: {}\nLoss: {:.3f}".format(
+                        model.train_tokens, len(model.words), model.loss))
+                else:
+                    await utils.answer(message, html.escape(await self._answer(chat, rest, cmd == "gen")))
+            elif cmd == "forget":
+                await utils.answer(message, "✅ Удалено твоих сообщений: {}".format(self._forget(message)))
+            elif cmd == "clear":
+                data.pop(chat, None)
+                self._save(data)
+                self._changed(chat, erase=True)
+                await utils.answer(message, "✅ Корпус, разрешения и модель этой группы удалены.")
+            elif cmd == "stats":
                 model = self._models.get(chat)
-                await utils.answer(message, "🧠 NativeAI {}\nСайты: {}\nПримеры чата: {}\n"
-                                   "Модель в памяти: {}\nВнешние LLM: нет".format(
-                    self.VERSION, len(self._sites()),
-                    sum(1 for x in self._facts() if x["chat"] == chat),
-                    "обучена" if model else "не обучена"
-                ))
+                messages = group.get("messages", [])
+                await utils.answer(message, "🧠 NativeAI {}\nГруппа: {}\nУчастников: {}\n"
+                    "Сообщений: {}/{}\nТокенов: {}\nАвтоответы: {}\nОбучение: {}\nLoss: {}".format(
+                        self.VERSION, "ON" if group.get("enabled") else "OFF",
+                        len(group.get("members", [])), len(messages), self.MAX_GROUP,
+                        sum(len(tokens(x["text"])) for x in messages),
+                        "ON" if group.get("auto") else "OFF",
+                        "нужны новые данные" if model is None else "модель в RAM",
+                        "{:.3f}".format(model.loss) if model else "—"))
             else:
-                await utils.answer(message,
-                    "🧠 <b>NativeAI — своя нейросеть</b>\n\n"
-                    "<code>.nai add URL</code> — добавить текст сайта\n"
-                    "<code>.nai train</code> — обучить модель\n"
-                    "<code>.nai ask вопрос</code> — поиск ответа + генерация\n"
-                    "<code>.nai gen текст</code> — чистая нейрогенерация\n"
-                    "<code>.nai teach вопрос | ответ</code> — пример\n"
-                    "<code>.nai enable / disable</code> — ответы в группе\n"
-                    "<code>.nai sites / drop ID</code> — управление сайтами\n"
-                    "<code>.nai stats / forget / clear</code> — память\n\n"
-                    "В группе: !ai вопрос, !ailearn вопрос | ответ, !aiforget.\n"
-                    "Модель маленькая, без API; веса в RAM, корпус в базе Hikka. "
-                    "Возможны бессмысленные ответы.")
-        except (ValueError, aiohttp.ClientError, asyncio.TimeoutError) as exc:
-            await utils.answer(message, "❌ " + html.escape(str(exc)[:220]))
-        except Exception as exc:
-            await utils.answer(message, "❌ NativeAI: " + html.escape(type(exc).__name__))
+                await utils.answer(message, "🤖 <b>NativeAI 2.0</b> — локальная нейросеть\n\n"
+                    "<code>.nai enable</code> — включить в группе\n"
+                    "<code>.nai auto on/off</code> — разговор без команды\n"
+                    "<code>.nai train</code> — обучение вручную\n"
+                    "<code>.nai ask вопрос</code> — спросить\n"
+                    "<code>.nai gen текст</code> — нейрогенерация\n"
+                    "<code>.nai stats</code> — корпус и loss\n"
+                    "<code>.nai disable</code> — остановить\n"
+                    "<code>.nai clear</code> — удалить данные группы\n\n"
+                    "Участники: !aijoin, !aileave, !ai вопрос. "
+                    "Новые обычные сообщения разрешивших участников автоматически идут в корпус. "
+                    "Обучение запускается раз в минуту при новых данных. Без сайтов и API.")
+        except ValueError as e:
+            await utils.answer(message, "❌ " + html.escape(str(e)[:200]))
+        except Exception as e:
+            await utils.answer(message, "❌ NativeAI: " + html.escape(type(e).__name__))
