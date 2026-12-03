@@ -98,14 +98,14 @@ class TinyLM:
 class HardNativeAIMod(loader.Module):
     """Своя нейросеть, которая учится на переписке группы без сторонних API."""
     strings = {"name": "NativeAI"}
-    VERSION = "2.4.0"
+    VERSION = "2.5.0"
     MAX_GROUP = 500
-    MAX_GROUPS = 10
+    MAX_GROUPS = 50
     MAX_STYLE = 3000
     STYLE_PER_GROUP = 50
     NOTICE = (
         "В этой группе включены автоматические ответы ИИ NektoTeam. "
-        "Обучение на своих сообщениях: !aijoin. "
+        "Обучение в этой группе: !aijoin. Общая модель сленга для разных групп: !aiglobal. "
         "Остановить обучение и удалить свои данные: !aileave."
     )
 
@@ -142,43 +142,23 @@ class HardNativeAIMod(loader.Module):
         return bool(self.get("chat_enabled", True))
 
     def _style_rows(self):
-        rows = self.get("owner_style_v24", [])
-        return rows if isinstance(rows, list) else []
+        # Shared style only uses messages explicitly permitted for cross-group training.
+        rows = []
+        for gid, info in self._groups().items():
+            if not info.get("enabled"):
+                continue
+            allowed = set(info.get("global_members", []))
+            for row in info.get("messages", []):
+                if row.get("user") in allowed and row.get("user") != str(self._owner_id):
+                    rows.append(row)
+        return rows[-self.MAX_STYLE:]
 
-    def _style_row(self, message, chat=None):
-        if getattr(message, "sender_id", None) != self._owner_id:
-            return None
-        if getattr(message, "fwd_from", None) or getattr(message, "media", None):
-            return None
-        raw = (getattr(message, "raw_text", "") or "").strip()
-        if not raw or raw.startswith((".", "!", "/", "🤖", "В этой группе включены")):
-            return None
-        text = self._clean(raw)
-        if len(tokens(text)) < 2:
-            return None
-        gid = str(chat if chat is not None else message.chat_id)
-        mid = int(message.id)
-        if mid in self._sent.get(gid, []):
-            return None
-        return {"chat": gid, "id": mid, "text": text}
-
-    def _merge_style(self, rows):
-        if not rows:
-            return 0
-        existing = self._style_rows()
-        seen = {(x["chat"], x["id"]) for x in existing}
-        count = 0
-        for row in rows:
-            key = (row["chat"], row["id"])
-            if key not in seen:
-                existing.append(row)
-                seen.add(key)
-                count += 1
-        if count:
-            self.set("owner_style_v24", existing[-self.MAX_STYLE:])
-            self._style_revision += 1
-            self._style_dirty = True
-        return count
+    def _style_changed(self, erase=False):
+        self._style_revision += 1
+        self._style_dirty = True
+        if erase:
+            self._style_epoch += 1
+            self._style_model = None
 
     async def _fit_style(self):
         async with self._train_lock:
@@ -198,49 +178,50 @@ class HardNativeAIMod(loader.Module):
 
     async def _train_all(self):
         if self._style_scan.locked():
-            raise ValueError("Обучение всех групп уже запущено")
+            raise ValueError("Общее обучение уже запущено")
         async with self._style_scan:
             self.set("train_all_enabled", True)
-            epoch = self._style_epoch
-            groups, errors, added = 0, 0, 0
-            async for dialog in self._client.iter_dialogs():
-                if epoch != self._style_epoch or not self.get("train_all_enabled", False):
-                    break
-                if not getattr(dialog, "is_group", False):
-                    continue
-                groups += 1
-                batch = []
-                try:
-                    async for msg in self._client.iter_messages(
-                        dialog.entity, from_user="me", limit=self.STYLE_PER_GROUP
-                    ):
-                        row = self._style_row(msg, dialog.id)
-                        if row:
-                            batch.append(row)
-                except asyncio.CancelledError:
-                    raise
-                except Exception:
-                    errors += 1
-                    continue
-                if epoch != self._style_epoch or not self.get("train_all_enabled", False):
-                    break
-                added += self._merge_style(list(reversed(batch)))
-            if epoch != self._style_epoch or not self.get("train_all_enabled", False):
-                raise ValueError("Обучение всех групп остановлено")
-            style = await self._fit_style()
-            local_trained = 0
+            self._style_dirty = True
+            groups, trained, total, errors = 0, 0, 0, 0
+            # Existing local corpora remain isolated. New groups can join automatically.
             for gid, info in list(self._groups().items()):
-                if not self.get("train_all_enabled", False) or epoch != self._style_epoch:
+                if not self.get("train_all_enabled", False):
                     break
                 if not info.get("enabled"):
                     continue
+                groups += 1
+                total += len(info.get("messages", []))
                 try:
                     await self._train(gid)
-                    local_trained += 1
+                    trained += 1
                 except ValueError:
                     pass
-            return groups, errors, added, local_trained, style
+                except Exception:
+                    errors += 1
+            model = await self._fit_style()
+            return groups, errors, total, trained, model
 
+    def _join_global(self, message):
+        if not self.get("train_all_enabled", False):
+            raise ValueError("Общее обучение не включено")
+        gid, uid = self._chat(message), str(message.sender_id)
+        data = self._groups()
+        if gid not in data:
+            if len(data) >= self.MAX_GROUPS:
+                raise ValueError("Лимит групп")
+            data[gid] = {"enabled": True, "learn_only": True, "auto": False,
+                         "members": [], "messages": [], "global_members": []}
+        info = data[gid]
+        if not info.get("enabled"):
+            raise ValueError("Владелец отключил эту группу")
+        members = info.setdefault("members", [])
+        allowed = info.setdefault("global_members", [])
+        if uid not in members:
+            members.append(uid)
+        if uid not in allowed:
+            allowed.append(uid)
+        self._save(data)
+        self._changed(gid)
 
     @staticmethod
     def _group_id(value):
@@ -259,13 +240,14 @@ class HardNativeAIMod(loader.Module):
                 (isinstance(entity, types.Channel) and getattr(entity, "megagroup", False))):
             raise ValueError("Указанный ID не является доступной группой")
         previous = data.get(chat, {})
-        if not previous.get("enabled"):
+        if not previous.get("enabled") or previous.get("learn_only"):
             # One transparent activation notice, without a greeting or repeated intro.
             await self._client.send_message(entity, self.NOTICE, parse_mode=None)
             data = self._groups()
             group = data.setdefault(chat, {"members": [], "messages": []})
             group["enabled"] = True
             group["auto"] = True
+            group["learn_only"] = False
             self._save(data)
             self._changed(chat)
         self.set("selected_group", chat)
@@ -286,12 +268,15 @@ class HardNativeAIMod(loader.Module):
     def _changed(self, chat, erase=False):
         self._revisions[chat] = self._revisions.get(chat, 0) + 1
         self._dirty.add(chat)
+        self._style_changed(erase)
         if erase:
             self._epochs[chat] = self._epochs.get(chat, 0) + 1
             self._models.pop(chat, None)
 
     async def client_ready(self):
         self._owner_id = int((await self._client.get_me()).id)
+        # v2.4 owner-only history is no longer needed.
+        self.set("owner_style_v24", [])
         # No website corpus or v1 examples are used.
         self._dirty.update(k for k,v in self._groups().items() if v.get("enabled"))
         self._style_dirty = bool(self.get("train_all_enabled", False) and self._style_rows())
@@ -362,6 +347,7 @@ class HardNativeAIMod(loader.Module):
         old = group.get("messages", [])
         group["messages"] = [x for x in old if x["user"] != user]
         group["members"] = [x for x in group.get("members", []) if x != user]
+        group["global_members"] = [x for x in group.get("global_members", []) if x != user]
         self._save(data)
         self._changed(chat, erase=True)
         return len(old) - len(group["messages"])
@@ -474,7 +460,7 @@ class HardNativeAIMod(loader.Module):
             example = self._example(chat, prompt)
             if example:
                 return self._casual(example)
-        model = self._models.get(chat) or self._style_model
+        model = self._style_model or self._models.get(chat)
         if model is None:
             try:
                 model = await self._train(chat)
@@ -490,18 +476,22 @@ class HardNativeAIMod(loader.Module):
         is_owner = getattr(message, "sender_id", None) == self._owner_id
         if is_owner and getattr(message, "out", False) and chat in self._sending:
             return
-        if is_owner and getattr(message, "out", False) and self.get("train_all_enabled", False):
-            row = self._style_row(message)
-            if row:
-                self._merge_style([row])
-        group = self._groups().get(chat, {})
-        if not group.get("enabled"):
-            return
         raw = (getattr(message, "raw_text", "") or "").strip()
         if not raw:
             return
         cmd, _, content = raw.partition(" ")
         cmd = cmd.lower()
+        if cmd == "!aiglobal":
+            try:
+                self._join_global(message)
+                if self._chat_enabled():
+                    await message.reply("ты разрешил обучение на своих сообщениях в общей модели сленга для разных групп. !aileave — удалить свои данные", parse_mode=None)
+            except ValueError:
+                pass
+            return
+        group = self._groups().get(chat, {})
+        if not group.get("enabled"):
+            return
         if cmd == "!aijoin":
             self._join(message)
             if self._chat_enabled():
@@ -512,8 +502,9 @@ class HardNativeAIMod(loader.Module):
             if self._chat_enabled():
                 await message.reply("твои сообщения больше не используются для обучения. удалено: {}. ии в группе остаётся включённым.".format(n), parse_mode=None)
             return
-        self._record(message, raw)
-        if not self._chat_enabled() or getattr(message, "out", False):
+        if not (is_owner and getattr(message, "out", False)):
+            self._record(message, raw)
+        if group.get("learn_only") or not self._chat_enabled() or getattr(message, "out", False):
             return
         replied_to = getattr(message, "reply_to_msg_id", None)
         named = bool(re.match(r"^(?:@?nektoteam|некто(?:тим)?)(?:[\s,:!?]|$)", raw, re.I))
@@ -587,19 +578,23 @@ class HardNativeAIMod(loader.Module):
                     await utils.answer(message, "✅ Общее обучение остановлено. Локальные группы не изменены.")
                 elif rest.lower() == "all clear":
                     self.set("train_all_enabled", False)
-                    self.set("owner_style_v24", [])
+                    # Drop cross-group permission without deleting local opt-in data.
+                    data = self._groups()
+                    for info in data.values():
+                        info["global_members"] = []
+                    self._save(data)
                     self._style_epoch += 1
                     self._style_model = None
                     self._style_dirty = False
-                    await utils.answer(message, "✅ Общий корпус твоих сообщений и модель удалены.")
+                    await utils.answer(message, "✅ Общие разрешения и модель сленга удалены. Локальные корпуса сохранены.")
                 else:
-                    status = await utils.answer(message, "🧠 Собираю твои сообщения из доступных групп...")
+                    status = await utils.answer(message, "🧠 Обучаюсь на разговорной лексике участников из доступных корпусов...")
                     groups, errors, added, local, model = await self._train_all()
                     await utils.answer(status or message,
                         "✅ Общее обучение включено\nГрупп просмотрено: {}\n"
-                        "Новых твоих сообщений: {}\nКорпус стиля: {}\n"
+                        "Сообщений участников в группах: {}\nОбщий корпус сленга: {}\n"
                         "Локальных моделей: {}\nОшибок доступа: {}\nLoss: {}\n"
-                        "Другие участники — только по !aijoin. ЛС не читаются.".format(
+                        "Для общей модели: !aiglobal в любой группе. ЛС не читаются.".format(
                             groups, added, len(self._style_rows()), local, errors,
                             "{:.3f}".format(model.loss) if model else "мало данных"))
             elif cmd == "set":
@@ -657,7 +652,7 @@ class HardNativeAIMod(loader.Module):
                 messages = group.get("messages", [])
                 await utils.answer(message, "🧠 NativeAI {}\nГруппа: {} · {}\nУчастников: {}\n"
                     "Сообщений: {}/{}\nТокенов: {}\nАвтоответы: {}\nОбучение: {}\nLoss: {}\n"
-                    "Общие ответы: {}\nTrain all: {}\nКорпус своего стиля: {}".format(
+                    "Общие ответы: {}\nTrain all: {}\nОбщий корпус сленга: {}".format(
                         self.VERSION, chat, "ON" if group.get("enabled") else "OFF",
                         len(group.get("members", [])), len(messages), self.MAX_GROUP,
                         sum(len(tokens(x["text"])) for x in messages),
@@ -668,7 +663,7 @@ class HardNativeAIMod(loader.Module):
                         "ON" if self.get("train_all_enabled", False) else "OFF",
                         len(self._style_rows())))
             else:
-                await utils.answer(message, "🤖 <b>NektoTeam 2.4</b> — локальная нейросеть\n\n"
+                await utils.answer(message, "🤖 <b>NektoTeam 2.5</b> — локальная нейросеть\n\n"
                     "<code>.nai set -100...</code> — подключить группу по ID\n"
                     "<code>.nai unset ID</code> — отключить группу\n"
                     "<code>.nai groups</code> — список групп\n"
@@ -676,14 +671,14 @@ class HardNativeAIMod(loader.Module):
                     "<code>.nai auto on/off</code> — разговор без команды\n"
                     "<code>.nai train</code> — обучение вручную\n"
                     "<code>.nai chat on/off</code> — включить/выключить все ответы\n"
-                    "<code>.nai train all</code> — свой стиль из всех доступных групп\n"
+                    "<code>.nai train all</code> — модели разговорной лексики участников\n"
                     "<code>.nai train all off/clear</code> — остановить/очистить общий корпус\n"
                     "<code>.nai ask вопрос</code> — спросить\n"
                     "<code>.nai gen текст</code> — нейрогенерация\n"
                     "<code>.nai stats</code> — корпус и loss\n"
                     "<code>.nai disable</code> — остановить\n"
                     "<code>.nai clear</code> — удалить данные группы\n\n"
-                    "Участники: !aijoin, !aileave, !ai вопрос. "
+                    "Участники: !aijoin, !aiglobal, !aileave, !ai вопрос. "
                     "Новые обычные сообщения разрешивших участников автоматически идут в корпус. "
                     "Обучение запускается раз в минуту при новых данных. Без сайтов и API.")
         except ValueError as e:
