@@ -98,7 +98,7 @@ class TinyLM:
 class HardNativeAIMod(loader.Module):
     """Своя нейросеть, которая учится на переписке группы без сторонних API."""
     strings = {"name": "NativeAI"}
-    VERSION = "2.3.0"
+    VERSION = "2.3.1"
     MAX_GROUP = 500
     MAX_GROUPS = 10
     NOTICE = (
@@ -118,6 +118,7 @@ class HardNativeAIMod(loader.Module):
         self._sent = {}
         self._worker = None
         self._train_lock = asyncio.Lock()
+        self._owner_id = None
 
     def _groups(self):
         value = self.get("group_corpus_v2", {})
@@ -178,6 +179,7 @@ class HardNativeAIMod(loader.Module):
             self._models.pop(chat, None)
 
     async def client_ready(self):
+        self._owner_id = int((await self._client.get_me()).id)
         # No website corpus or v1 examples are used.
         self._dirty.update(k for k,v in self._groups().items() if v.get("enabled"))
         self._worker = asyncio.create_task(self._loop())
@@ -379,7 +381,7 @@ class HardNativeAIMod(loader.Module):
             return
         if cmd in ("!aileave", "!aiforget"):
             n = self._forget(message)
-            await message.reply("обучение отключено, удалено сообщений: {}".format(n), parse_mode=None)
+            await message.reply("твои сообщения больше не используются для обучения. удалено: {}. ии в группе остаётся включённым.".format(n), parse_mode=None)
             return
         self._record(message, raw)
         if getattr(message, "out", False):
@@ -421,6 +423,11 @@ class HardNativeAIMod(loader.Module):
     @loader.owner
     async def naicmd(self, message):
         """set ID / unset ID / groups / enable / disable / auto on|off / train / ask / stats."""
+        # Defense in depth: even if Hikka command permissions were changed,
+        # only this account itself may execute management commands.
+        if (not getattr(message, "out", False) or self._owner_id is None
+                or getattr(message, "sender_id", None) != self._owner_id):
+            return
         raw = (utils.get_args_raw(message) or "").strip()
         cmd, _, rest = raw.partition(" ")
         cmd, rest = cmd.lower(), rest.strip()
@@ -496,7 +503,7 @@ class HardNativeAIMod(loader.Module):
                         "нужны новые данные" if model is None else "модель в RAM",
                         "{:.3f}".format(model.loss) if model else "—"))
             else:
-                await utils.answer(message, "🤖 <b>NektoTeam 2.3</b> — локальная нейросеть\n\n"
+                await utils.answer(message, "🤖 <b>NektoTeam 2.3.1</b> — локальная нейросеть\n\n"
                     "<code>.nai set -100...</code> — подключить группу по ID\n"
                     "<code>.nai unset ID</code> — отключить группу\n"
                     "<code>.nai groups</code> — список групп\n"
