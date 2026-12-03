@@ -98,9 +98,11 @@ class TinyLM:
 class HardNativeAIMod(loader.Module):
     """Своя нейросеть, которая учится на переписке группы без сторонних API."""
     strings = {"name": "NativeAI"}
-    VERSION = "2.3.1"
+    VERSION = "2.4.0"
     MAX_GROUP = 500
     MAX_GROUPS = 10
+    MAX_STYLE = 3000
+    STYLE_PER_GROUP = 50
     NOTICE = (
         "В этой группе включены автоматические ответы ИИ NektoTeam. "
         "Обучение на своих сообщениях: !aijoin. "
@@ -119,6 +121,12 @@ class HardNativeAIMod(loader.Module):
         self._worker = None
         self._train_lock = asyncio.Lock()
         self._owner_id = None
+        self._style_model = None
+        self._style_dirty = False
+        self._style_revision = 0
+        self._style_epoch = 0
+        self._style_scan = asyncio.Lock()
+        self._sending = set()
 
     def _groups(self):
         value = self.get("group_corpus_v2", {})
@@ -129,6 +137,110 @@ class HardNativeAIMod(loader.Module):
 
     def _chat(self, message):
         return str(message.chat_id)
+
+    def _chat_enabled(self):
+        return bool(self.get("chat_enabled", True))
+
+    def _style_rows(self):
+        rows = self.get("owner_style_v24", [])
+        return rows if isinstance(rows, list) else []
+
+    def _style_row(self, message, chat=None):
+        if getattr(message, "sender_id", None) != self._owner_id:
+            return None
+        if getattr(message, "fwd_from", None) or getattr(message, "media", None):
+            return None
+        raw = (getattr(message, "raw_text", "") or "").strip()
+        if not raw or raw.startswith((".", "!", "/", "🤖", "В этой группе включены")):
+            return None
+        text = self._clean(raw)
+        if len(tokens(text)) < 2:
+            return None
+        gid = str(chat if chat is not None else message.chat_id)
+        mid = int(message.id)
+        if mid in self._sent.get(gid, []):
+            return None
+        return {"chat": gid, "id": mid, "text": text}
+
+    def _merge_style(self, rows):
+        if not rows:
+            return 0
+        existing = self._style_rows()
+        seen = {(x["chat"], x["id"]) for x in existing}
+        count = 0
+        for row in rows:
+            key = (row["chat"], row["id"])
+            if key not in seen:
+                existing.append(row)
+                seen.add(key)
+                count += 1
+        if count:
+            self.set("owner_style_v24", existing[-self.MAX_STYLE:])
+            self._style_revision += 1
+            self._style_dirty = True
+        return count
+
+    async def _fit_style(self):
+        async with self._train_lock:
+            if not self.get("train_all_enabled", False):
+                return None
+            revision, epoch = self._style_revision, self._style_epoch
+            docs = [x["text"] for x in self._style_rows()]
+            if sum(len(tokens(x)) for x in docs) < 40:
+                return None
+            model = await asyncio.get_running_loop().run_in_executor(None, TinyLM, docs, 260)
+            if epoch != self._style_epoch or not self.get("train_all_enabled", False):
+                return None
+            self._style_model = model
+            if revision == self._style_revision:
+                self._style_dirty = False
+            return model
+
+    async def _train_all(self):
+        if self._style_scan.locked():
+            raise ValueError("Обучение всех групп уже запущено")
+        async with self._style_scan:
+            self.set("train_all_enabled", True)
+            epoch = self._style_epoch
+            groups, errors, added = 0, 0, 0
+            async for dialog in self._client.iter_dialogs():
+                if epoch != self._style_epoch or not self.get("train_all_enabled", False):
+                    break
+                if not getattr(dialog, "is_group", False):
+                    continue
+                groups += 1
+                batch = []
+                try:
+                    async for msg in self._client.iter_messages(
+                        dialog.entity, from_user="me", limit=self.STYLE_PER_GROUP
+                    ):
+                        row = self._style_row(msg, dialog.id)
+                        if row:
+                            batch.append(row)
+                except asyncio.CancelledError:
+                    raise
+                except Exception:
+                    errors += 1
+                    continue
+                if epoch != self._style_epoch or not self.get("train_all_enabled", False):
+                    break
+                added += self._merge_style(list(reversed(batch)))
+            if epoch != self._style_epoch or not self.get("train_all_enabled", False):
+                raise ValueError("Обучение всех групп остановлено")
+            style = await self._fit_style()
+            local_trained = 0
+            for gid, info in list(self._groups().items()):
+                if not self.get("train_all_enabled", False) or epoch != self._style_epoch:
+                    break
+                if not info.get("enabled"):
+                    continue
+                try:
+                    await self._train(gid)
+                    local_trained += 1
+                except ValueError:
+                    pass
+            return groups, errors, added, local_trained, style
+
 
     @staticmethod
     def _group_id(value):
@@ -182,6 +294,7 @@ class HardNativeAIMod(loader.Module):
         self._owner_id = int((await self._client.get_me()).id)
         # No website corpus or v1 examples are used.
         self._dirty.update(k for k,v in self._groups().items() if v.get("enabled"))
+        self._style_dirty = bool(self.get("train_all_enabled", False) and self._style_rows())
         self._worker = asyncio.create_task(self._loop())
 
     async def on_unload(self):
@@ -293,6 +406,13 @@ class HardNativeAIMod(loader.Module):
         while True:
             try:
                 await asyncio.sleep(60)
+                if self._style_dirty and self.get("train_all_enabled", False):
+                    try:
+                        await self._fit_style()
+                    except asyncio.CancelledError:
+                        raise
+                    except Exception:
+                        pass
                 for chat in list(self._dirty):
                     if not self._groups().get(chat, {}).get("enabled"):
                         self._dirty.discard(chat)
@@ -354,7 +474,7 @@ class HardNativeAIMod(loader.Module):
             example = self._example(chat, prompt)
             if example:
                 return self._casual(example)
-        model = self._models.get(chat)
+        model = self._models.get(chat) or self._style_model
         if model is None:
             try:
                 model = await self._train(chat)
@@ -367,6 +487,13 @@ class HardNativeAIMod(loader.Module):
         if not getattr(message, "is_group", False) or not getattr(message, "sender_id", None):
             return
         chat = self._chat(message)
+        is_owner = getattr(message, "sender_id", None) == self._owner_id
+        if is_owner and getattr(message, "out", False) and chat in self._sending:
+            return
+        if is_owner and getattr(message, "out", False) and self.get("train_all_enabled", False):
+            row = self._style_row(message)
+            if row:
+                self._merge_style([row])
         group = self._groups().get(chat, {})
         if not group.get("enabled"):
             return
@@ -377,14 +504,16 @@ class HardNativeAIMod(loader.Module):
         cmd = cmd.lower()
         if cmd == "!aijoin":
             self._join(message)
-            await message.reply("обучение включено. !aileave — отключить и удалить данные", parse_mode=None)
+            if self._chat_enabled():
+                await message.reply("обучение включено. !aileave — отключить и удалить данные", parse_mode=None)
             return
         if cmd in ("!aileave", "!aiforget"):
             n = self._forget(message)
-            await message.reply("твои сообщения больше не используются для обучения. удалено: {}. ии в группе остаётся включённым.".format(n), parse_mode=None)
+            if self._chat_enabled():
+                await message.reply("твои сообщения больше не используются для обучения. удалено: {}. ии в группе остаётся включённым.".format(n), parse_mode=None)
             return
         self._record(message, raw)
-        if getattr(message, "out", False):
+        if not self._chat_enabled() or getattr(message, "out", False):
             return
         replied_to = getattr(message, "reply_to_msg_id", None)
         named = bool(re.match(r"^(?:@?nektoteam|некто(?:тим)?)(?:[\s,:!?]|$)", raw, re.I))
@@ -395,7 +524,7 @@ class HardNativeAIMod(loader.Module):
                 return
             if raw.startswith(("!", ".", "/", "🤖")) or len(tokens(raw)) < 3:
                 return
-            if chat not in self._models:
+            if chat not in self._models and self._style_model is None:
                 return
         cooldown = 60 if not addressed else 8
         if chat in self._busy or time.monotonic() - self._last.get(chat, -100) < cooldown:
@@ -407,12 +536,16 @@ class HardNativeAIMod(loader.Module):
             if named:
                 prompt = re.sub(r"^(?:@?nektoteam|некто(?:тим)?)[\s,:!?]*", "", raw, flags=re.I).strip()
             reply = await self._answer(chat, prompt or "привет")
-            if not reply or not self._groups().get(chat, {}).get("enabled"):
+            if not reply or not self._chat_enabled() or not self._groups().get(chat, {}).get("enabled"):
                 return
-            sent = await message.reply(reply, parse_mode=None, link_preview=False)
-            cache = self._sent.setdefault(chat, [])
-            cache.append(sent.id)
-            del cache[:-40]
+            self._sending.add(chat)
+            try:
+                sent = await message.reply(reply, parse_mode=None, link_preview=False)
+                cache = self._sent.setdefault(chat, [])
+                cache.append(sent.id)
+                del cache[:-40]
+            finally:
+                self._sending.discard(chat)
         except asyncio.CancelledError:
             raise
         except Exception:
@@ -441,7 +574,35 @@ class HardNativeAIMod(loader.Module):
             chat = selected
         group = data.get(chat, {})
         try:
-            if cmd == "set":
+            if cmd == "chat":
+                if rest.lower() not in ("on", "off"):
+                    raise ValueError("Используй .nai chat on или .nai chat off")
+                self.set("chat_enabled", rest.lower() == "on")
+                await utils.answer(message, "✅ Ответы ИИ во всех группах: {}\nОбучение не изменено.".format(rest.upper()))
+            elif cmd == "train" and rest.lower() in ("all", "all off", "all clear"):
+                if rest.lower() == "all off":
+                    self.set("train_all_enabled", False)
+                    self._style_epoch += 1
+                    self._style_model = None
+                    await utils.answer(message, "✅ Общее обучение остановлено. Локальные группы не изменены.")
+                elif rest.lower() == "all clear":
+                    self.set("train_all_enabled", False)
+                    self.set("owner_style_v24", [])
+                    self._style_epoch += 1
+                    self._style_model = None
+                    self._style_dirty = False
+                    await utils.answer(message, "✅ Общий корпус твоих сообщений и модель удалены.")
+                else:
+                    status = await utils.answer(message, "🧠 Собираю твои сообщения из доступных групп...")
+                    groups, errors, added, local, model = await self._train_all()
+                    await utils.answer(status or message,
+                        "✅ Общее обучение включено\nГрупп просмотрено: {}\n"
+                        "Новых твоих сообщений: {}\nКорпус стиля: {}\n"
+                        "Локальных моделей: {}\nОшибок доступа: {}\nLoss: {}\n"
+                        "Другие участники — только по !aijoin. ЛС не читаются.".format(
+                            groups, added, len(self._style_rows()), local, errors,
+                            "{:.3f}".format(model.loss) if model else "мало данных"))
+            elif cmd == "set":
                 target = self._group_id(rest)
                 title = await self._enable_group(target)
                 await utils.answer(message, "✅ NativeAI: <b>{}</b>\nID: <code>{}</code>\n"
@@ -495,21 +656,28 @@ class HardNativeAIMod(loader.Module):
                 model = self._models.get(chat)
                 messages = group.get("messages", [])
                 await utils.answer(message, "🧠 NativeAI {}\nГруппа: {} · {}\nУчастников: {}\n"
-                    "Сообщений: {}/{}\nТокенов: {}\nАвтоответы: {}\nОбучение: {}\nLoss: {}".format(
+                    "Сообщений: {}/{}\nТокенов: {}\nАвтоответы: {}\nОбучение: {}\nLoss: {}\n"
+                    "Общие ответы: {}\nTrain all: {}\nКорпус своего стиля: {}".format(
                         self.VERSION, chat, "ON" if group.get("enabled") else "OFF",
                         len(group.get("members", [])), len(messages), self.MAX_GROUP,
                         sum(len(tokens(x["text"])) for x in messages),
                         "ON" if group.get("auto") else "OFF",
                         "нужны новые данные" if model is None else "модель в RAM",
-                        "{:.3f}".format(model.loss) if model else "—"))
+                        "{:.3f}".format(model.loss) if model else "—",
+                        "ON" if self._chat_enabled() else "OFF",
+                        "ON" if self.get("train_all_enabled", False) else "OFF",
+                        len(self._style_rows())))
             else:
-                await utils.answer(message, "🤖 <b>NektoTeam 2.3.1</b> — локальная нейросеть\n\n"
+                await utils.answer(message, "🤖 <b>NektoTeam 2.4</b> — локальная нейросеть\n\n"
                     "<code>.nai set -100...</code> — подключить группу по ID\n"
                     "<code>.nai unset ID</code> — отключить группу\n"
                     "<code>.nai groups</code> — список групп\n"
                     "<code>.nai enable</code> — включить в текущей группе\n"
                     "<code>.nai auto on/off</code> — разговор без команды\n"
                     "<code>.nai train</code> — обучение вручную\n"
+                    "<code>.nai chat on/off</code> — включить/выключить все ответы\n"
+                    "<code>.nai train all</code> — свой стиль из всех доступных групп\n"
+                    "<code>.nai train all off/clear</code> — остановить/очистить общий корпус\n"
                     "<code>.nai ask вопрос</code> — спросить\n"
                     "<code>.nai gen текст</code> — нейрогенерация\n"
                     "<code>.nai stats</code> — корпус и loss\n"
