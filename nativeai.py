@@ -8,6 +8,8 @@ import hashlib
 import json
 import os
 import tempfile
+import io
+import zipfile
 from pathlib import Path
 from html.parser import HTMLParser
 import re
@@ -162,7 +164,7 @@ class TinyLM:
 class HardNativeAIMod(loader.Module):
     """Своя нейросеть, которая учится на переписке группы без сторонних API."""
     strings = {"name": "NativeAI"}
-    VERSION = "2.7.0"
+    VERSION = "2.8.0"
     MAX_GROUP = 500
     MAX_GROUPS = 50
     MAX_STYLE = 3000
@@ -317,35 +319,89 @@ class HardNativeAIMod(loader.Module):
         except Exception:
             return None
 
+    @staticmethod
+    def _parse_html_bytes(raw):
+        parser = TelegramExportParser()
+        parser.feed(raw.decode("utf-8-sig"))
+        parser.close()
+        return parser.messages
+
+    @classmethod
+    def _parse_zip(cls, archive):
+        # Read matching members directly, never extract files to disk.
+        messages = []
+        html_limit = 10 * 1024 * 1024
+        total_limit = 32 * 1024 * 1024
+        read_total = 0
+        try:
+            with zipfile.ZipFile(io.BytesIO(archive)) as z:
+                entries = z.infolist()
+                if len(entries) > 30000:
+                    raise ValueError("В ZIP слишком много файлов (лимит 30000)")
+                pages = []
+                for info in entries:
+                    path = info.filename.replace("\\", "/")
+                    name = path.rsplit("/", 1)[-1]
+                    if not info.is_dir() and re.fullmatch(
+                        r"messages(?:[ _-]?\d+| ?\(\d+\))?\.html?", name, re.I
+                    ):
+                        pages.append(info)
+                if not pages:
+                    raise ValueError("В ZIP не найдены messages.html / messages2.html")
+                if len(pages) > 100:
+                    raise ValueError("Слишком много HTML-страниц (лимит 100)")
+                if sum(p.file_size for p in pages) > total_limit:
+                    raise ValueError("Суммарный размер HTML в ZIP превышает 32 МиБ")
+                for info in sorted(pages, key=lambda p: p.filename):
+                    if info.flag_bits & 1:
+                        raise ValueError("ZIP с паролем не поддерживается")
+                    if info.file_size > html_limit:
+                        raise ValueError("Одна из HTML-страниц превышает 10 МиБ")
+                    with z.open(info) as entry:
+                        raw = entry.read(min(html_limit, total_limit - read_total) + 1)
+                    if len(raw) > html_limit or read_total + len(raw) > total_limit:
+                        raise ValueError("Превышен лимит распакованных HTML")
+                    read_total += len(raw)
+                    messages.extend(cls._parse_html_bytes(raw))
+                    if len(messages) > 100000:
+                        raise ValueError("В архиве больше 100000 текстовых сообщений")
+        except (zipfile.BadZipFile, NotImplementedError, RuntimeError, UnicodeError) as e:
+            raise ValueError("Не удалось прочитать ZIP/HTML: " + type(e).__name__) from e
+        return messages
+
     async def _import_text(self, message):
         if self._chat(message) != str(self._owner_id):
             raise ValueError("Импорт выполняется только в Избранном")
         reply = await message.get_reply_message()
         if not reply or not getattr(reply, "file", None):
-            raise ValueError("Ответь .nai import на messages.html или разрешённый .txt")
+            raise ValueError("Ответь .nai import на разрешённый ZIP, HTML или TXT")
         name = (getattr(reply.file, "name", "") or "").lower()
+        is_zip = name.endswith(".zip")
         is_html = name.endswith((".html", ".htm"))
-        limit = 10 * 1024 * 1024 if is_html else 256 * 1024
-        if not is_html and not name.endswith(".txt"):
-            raise ValueError("Поддерживаются HTML-экспорты Telegram и TXT")
+        limit = (50 * 1024 * 1024 if is_zip else
+                 10 * 1024 * 1024 if is_html else 256 * 1024)
+        if not (is_zip or is_html or name.endswith(".txt")):
+            raise ValueError("Поддерживаются ZIP, HTML-экспорты Telegram и TXT")
         if (getattr(reply.file, "size", 0) or 0) > limit:
-            raise ValueError("Лимит: HTML 10 МиБ, TXT 256 КиБ")
+            raise ValueError("Лимит: ZIP 50 МиБ, HTML 10 МиБ, TXT 256 КиБ")
         raw = await reply.download_media(file=bytes)
         if not raw or len(raw) > limit:
             raise ValueError("Пустой или слишком большой файл")
         try:
-            content = raw.decode("utf-8-sig")
+            if is_zip:
+                extracted = await asyncio.get_running_loop().run_in_executor(
+                    None, self._parse_zip, raw
+                )
+            elif is_html:
+                extracted = await asyncio.get_running_loop().run_in_executor(
+                    None, self._parse_html_bytes, raw
+                )
+            else:
+                extracted = raw.decode("utf-8-sig").splitlines()
         except UnicodeError:
             raise ValueError("Нужна кодировка UTF-8")
-        if is_html:
-            parser = TelegramExportParser()
-            parser.feed(content)
-            parser.close()
-            extracted = parser.messages
-            if not extracted:
-                raise ValueError("В HTML не найдены текстовые сообщения Telegram")
-        else:
-            extracted = content.splitlines()
+        if not extracted:
+            raise ValueError("Не найдены текстовые сообщения для обучения")
         lines = []
         for line in extracted:
             clean = self._clean(line)
@@ -835,7 +891,7 @@ class HardNativeAIMod(loader.Module):
                         "✅ Общее обучение включено\nГрупп просмотрено: {}\n"
                         "Сообщений участников в группах: {}\nОбщий корпус сленга: {}\n"
                         "Локальных моделей: {}\nОшибок доступа: {}\nLoss: {}\n"
-                        "Для диалогов: !aiglobal или разрешённый HTML/TXT.\nФайл: {}".format(
+                        "Для диалогов: !aiglobal или разрешённый ZIP/HTML/TXT.\nФайл: {}".format(
                             groups, added, len(self._style_rows()), local, errors,
                             "{:.3f}".format(model.loss) if model else "мало данных",
                             "nektoteam.npz" if self._model_path().is_file() else (self._file_error or "пока нет")))
@@ -905,7 +961,7 @@ class HardNativeAIMod(loader.Module):
                         "ON" if self.get("train_all_enabled", False) else "OFF",
                         len(self._style_rows())))
             else:
-                await utils.answer(message, "🤖 <b>NektoTeam 2.7</b> — локальная нейросеть\n\n"
+                await utils.answer(message, "🤖 <b>NektoTeam 2.8</b> — локальная нейросеть\n\n"
                     "<code>.nai set -100...</code> — подключить группу по ID\n"
                     "<code>.nai unset ID</code> — отключить группу\n"
                     "<code>.nai groups</code> — список групп\n"
@@ -916,7 +972,7 @@ class HardNativeAIMod(loader.Module):
                     "<code>.nai train me</code> — свой стиль\n"
                     "<code>.nai train others</code> — чужой стиль из разрешённого корпуса\n"
                     "<code>.nai train all</code> — оба источника\n"
-                    "<code>.nai import</code> — импорт HTML-экспорта Telegram или TXT в Избранном\n"
+                    "<code>.nai import</code> — импорт ZIP/HTML-экспорта Telegram или TXT в Избранном\n"
                     "<code>.nai model</code> — отправить NPZ в Избранное\n"
                     "<code>.nai train all off/clear</code> — остановить/очистить общий корпус\n"
                     "<code>.nai ask вопрос</code> — спросить\n"
