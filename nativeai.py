@@ -9,6 +9,7 @@ import json
 import os
 import tempfile
 from pathlib import Path
+from html.parser import HTMLParser
 import re
 import time
 
@@ -21,6 +22,64 @@ TOKEN = re.compile(r"[\w]+|[.!?,:;]", re.UNICODE)
 
 def tokens(text):
     return TOKEN.findall(text.lower())
+
+
+class TelegramExportParser(HTMLParser):
+    """Extract message text only from Telegram Desktop/AyuGram HTML exports."""
+    VOID = {"area", "base", "br", "col", "embed", "hr", "img", "input",
+            "link", "meta", "param", "source", "track", "wbr"}
+
+    def __init__(self):
+        super().__init__(convert_charrefs=True)
+        self.stack = []
+        self.parts = []
+        self.messages = []
+
+    def _capturing(self):
+        roles = [role for _, role in self.stack]
+        return "text" in roles and "skip" not in roles
+
+    def handle_starttag(self, tag, attrs):
+        classes = set(dict(attrs).get("class", "").split())
+        parent = self.stack[-1][1] if self.stack else ""
+        role = ""
+        if tag in ("script", "style", "noscript", "template") or parent == "skip":
+            role = "skip"
+        elif tag == "div" and {"message", "default"}.issubset(classes):
+            role = "message"
+        elif tag == "div" and parent == "message" and "body" in classes:
+            role = "body"
+        elif tag == "div" and parent == "body" and "text" in classes:
+            role = "text"
+            self.parts = []
+        if self._capturing() and tag in ("br", "p", "div", "li"):
+            self.parts.append(" ")
+        if tag not in self.VOID:
+            self.stack.append((tag, role))
+
+    def handle_startendtag(self, tag, attrs):
+        self.handle_starttag(tag, attrs)
+        if tag not in self.VOID:
+            self.handle_endtag(tag)
+
+    def handle_data(self, data):
+        if self._capturing():
+            self.parts.append(data)
+
+    def handle_endtag(self, tag):
+        if tag in self.VOID:
+            return
+        for index in range(len(self.stack) - 1, -1, -1):
+            if self.stack[index][0] == tag:
+                removed = self.stack[index:]
+                del self.stack[index:]
+                if any(role == "text" for _, role in removed):
+                    text = " ".join("".join(self.parts).split())
+                    if text:
+                        self.messages.append(text)
+                    self.parts = []
+                break
+
 
 
 class TinyLM:
@@ -103,7 +162,7 @@ class TinyLM:
 class HardNativeAIMod(loader.Module):
     """Своя нейросеть, которая учится на переписке группы без сторонних API."""
     strings = {"name": "NativeAI"}
-    VERSION = "2.6.0"
+    VERSION = "2.7.0"
     MAX_GROUP = 500
     MAX_GROUPS = 50
     MAX_STYLE = 3000
@@ -263,28 +322,47 @@ class HardNativeAIMod(loader.Module):
             raise ValueError("Импорт выполняется только в Избранном")
         reply = await message.get_reply_message()
         if not reply or not getattr(reply, "file", None):
-            raise ValueError("Ответь .nai import на разрешённый .txt датасет")
-        name = getattr(reply.file, "name", "") or ""
-        if not name.lower().endswith(".txt") or (getattr(reply.file, "size", 0) or 0) > 262144:
-            raise ValueError("Нужен UTF-8 .txt до 256 КиБ")
+            raise ValueError("Ответь .nai import на messages.html или разрешённый .txt")
+        name = (getattr(reply.file, "name", "") or "").lower()
+        is_html = name.endswith((".html", ".htm"))
+        limit = 10 * 1024 * 1024 if is_html else 256 * 1024
+        if not is_html and not name.endswith(".txt"):
+            raise ValueError("Поддерживаются HTML-экспорты Telegram и TXT")
+        if (getattr(reply.file, "size", 0) or 0) > limit:
+            raise ValueError("Лимит: HTML 10 МиБ, TXT 256 КиБ")
         raw = await reply.download_media(file=bytes)
-        if not raw or len(raw) > 262144:
+        if not raw or len(raw) > limit:
             raise ValueError("Пустой или слишком большой файл")
         try:
             content = raw.decode("utf-8-sig")
         except UnicodeError:
             raise ValueError("Нужна кодировка UTF-8")
+        if is_html:
+            parser = TelegramExportParser()
+            parser.feed(content)
+            parser.close()
+            extracted = parser.messages
+            if not extracted:
+                raise ValueError("В HTML не найдены текстовые сообщения Telegram")
+        else:
+            extracted = content.splitlines()
         lines = []
-        for line in content.splitlines():
+        for line in extracted:
             clean = self._clean(line)
+            clean = re.sub(r"(?<![\w@])@[A-Za-z0-9_]{3,32}\b", "", clean)
+            clean = re.sub(r"\b(?:t\.me|telegram\.me)/\S+", "", clean, flags=re.I)
+            clean = " ".join(clean.split())
             if len(tokens(clean)) >= 2:
                 lines.append(clean)
         if not lines:
-            raise ValueError("Не найден текст для обучения")
+            raise ValueError("Не найден пригодный текст для обучения")
         old = self.get("imported_corpus_v26", []) or []
-        self.set("imported_corpus_v26", list(dict.fromkeys(old + lines))[-1500:])
-        self._style_changed()
-        return len(lines)
+        merged = list(dict.fromkeys(old + lines))[-self.MAX_STYLE:]
+        added = len(set(merged) - set(old))
+        self.set("imported_corpus_v26", merged)
+        if merged != old:
+            self._style_changed(erase=True)
+        return len(extracted), added, len(merged)
 
     def _style_changed(self, erase=False):
         self._style_revision += 1
@@ -714,8 +792,11 @@ class HardNativeAIMod(loader.Module):
                 self.set("chat_enabled", rest.lower() == "on")
                 await utils.answer(message, "✅ Ответы ИИ во всех группах: {}\nОбучение не изменено.".format(rest.upper()))
             elif cmd == "import":
-                count = await self._import_text(message)
-                await utils.answer(message, "✅ Импортировано строк: {}. .nai train all".format(count))
+                found, added, total = await self._import_text(message)
+                await utils.answer(message,
+                    "✅ Импорт завершён\nТекстов найдено: {}\n"
+                    "Новых примеров: {}\nВ корпусе: {}\n"
+                    "Обучение: .nai train all".format(found, added, total))
             elif cmd == "model":
                 path = self._model_path()
                 if not path.is_file():
@@ -754,7 +835,7 @@ class HardNativeAIMod(loader.Module):
                         "✅ Общее обучение включено\nГрупп просмотрено: {}\n"
                         "Сообщений участников в группах: {}\nОбщий корпус сленга: {}\n"
                         "Локальных моделей: {}\nОшибок доступа: {}\nLoss: {}\n"
-                        "Для чужих диалогов: !aiglobal или разрешённый .txt.\nФайл: {}".format(
+                        "Для диалогов: !aiglobal или разрешённый HTML/TXT.\nФайл: {}".format(
                             groups, added, len(self._style_rows()), local, errors,
                             "{:.3f}".format(model.loss) if model else "мало данных",
                             "nektoteam.npz" if self._model_path().is_file() else (self._file_error or "пока нет")))
@@ -824,7 +905,7 @@ class HardNativeAIMod(loader.Module):
                         "ON" if self.get("train_all_enabled", False) else "OFF",
                         len(self._style_rows())))
             else:
-                await utils.answer(message, "🤖 <b>NektoTeam 2.6</b> — локальная нейросеть\n\n"
+                await utils.answer(message, "🤖 <b>NektoTeam 2.7</b> — локальная нейросеть\n\n"
                     "<code>.nai set -100...</code> — подключить группу по ID\n"
                     "<code>.nai unset ID</code> — отключить группу\n"
                     "<code>.nai groups</code> — список групп\n"
@@ -835,7 +916,7 @@ class HardNativeAIMod(loader.Module):
                     "<code>.nai train me</code> — свой стиль\n"
                     "<code>.nai train others</code> — чужой стиль из разрешённого корпуса\n"
                     "<code>.nai train all</code> — оба источника\n"
-                    "<code>.nai import</code> — импорт разрешённого TXT в Избранном\n"
+                    "<code>.nai import</code> — импорт HTML-экспорта Telegram или TXT в Избранном\n"
                     "<code>.nai model</code> — отправить NPZ в Избранное\n"
                     "<code>.nai train all off/clear</code> — остановить/очистить общий корпус\n"
                     "<code>.nai ask вопрос</code> — спросить\n"
