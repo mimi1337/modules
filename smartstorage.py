@@ -12,7 +12,7 @@ from .. import loader, utils
 class SmartStorageMod(loader.Module):
     """Личное файловое хранилище Telegram."""
     strings = {"name": "SmartStorage"}
-    VERSION = "1.0.0"
+    VERSION = "1.1.0"
     MARKER = "#SmartStorage"
     SCAN_LIMIT = 2000
     PAGE_SIZE = 10
@@ -63,7 +63,7 @@ class SmartStorageMod(loader.Module):
     async def _entity(self):
         raw = str(self.config["storage_chat"]).strip()
         if not raw:
-            raise ValueError("Сначала .sscreate или .config SmartStorage → storage_chat")
+            raise ValueError("Сначала .save create или .config SmartStorage → storage_chat")
         try:
             number = int(raw)
         except ValueError:
@@ -110,15 +110,14 @@ class SmartStorageMod(loader.Module):
             if self._ours(msg):
                 yield msg
 
-    @loader.owner
-    async def sscreatecmd(self, message):
+    async def _create(self, message, arg):
         """[название] — создать приватный канал и настроить хранилище."""
         try:
             await self._saved_only(message)
             async with self._lock:
                 if str(self.config["storage_chat"]).strip():
                     raise ValueError("Хранилище уже настроено. Для нового сначала очисти storage_chat в .config")
-                title = (utils.get_args_raw(message) or "SmartStorage").strip()[:80]
+                title = (arg.strip() or "SmartStorage")[:80]
                 result = await self._client(functions.channels.CreateChannelRequest(
                     title=title, about="Личное файловое хранилище SmartStorage",
                     broadcast=True, megagroup=False,
@@ -131,12 +130,11 @@ class SmartStorageMod(loader.Module):
                 await utils.answer(message,
                     "☁️ <b>SmartStorage создан</b>\n"
                     "Канал: <b>{}</b>\nID: <code>{}</code>\n"
-                    "Ответь <code>.sssave</code> на файл.".format(self._esc(title), peer))
+                    "Ответь <code>.save</code> на файл.".format(self._esc(title), peer))
         except Exception as exc:
             await self._error(message, exc)
 
-    @loader.owner
-    async def sssavecmd(self, message):
+    async def _save(self, message, arg):
         """[описание / #теги] — ответом на файл сохранить в хранилище."""
         try:
             reply = await message.get_reply_message()
@@ -150,7 +148,7 @@ class SmartStorageMod(loader.Module):
             file = reply.file
             mime = getattr(file, "mime_type", None) or ("image/jpeg" if reply.photo else "unknown")
             size = self._size(getattr(file, "size", 0))
-            note = " ".join((utils.get_args_raw(message) or "").split())[:220]
+            note = " ".join(arg.split())[:220]
             caption = (
                 self.MARKER + "\n"
                 "📁 " + name + "\n"
@@ -162,15 +160,20 @@ class SmartStorageMod(loader.Module):
                 saved = await self._client.send_file(
                     entity, reply.media, caption=caption, parse_mode=None
                 )
+                try:
+                    await saved.edit(caption.replace(self.MARKER, self.MARKER + "\n🔖 Номер: #" + str(saved.id), 1), parse_mode=None)
+                except Exception:
+                    # The upload succeeded; the message ID remains its catalog number.
+                    pass
             await utils.answer(message,
                 "✅ <b>Файл сохранён</b> · <code>#{}</code>".format(saved.id))
         except Exception as exc:
             await self._error(message, exc)
 
-    async def _list(self, message, query=None):
+    async def _list(self, message, arg="", query=None):
         await self._saved_only(message)
         entity = await self._entity()
-        raw = (utils.get_args_raw(message) or "").strip()
+        raw = arg.strip()
         page = 1
         if query is None:
             if raw:
@@ -202,51 +205,47 @@ class SmartStorageMod(loader.Module):
                 msg.id, self._esc(self._name(msg)),
                 self._esc(self._size(getattr(msg.file, "size", 0)))))
         if more and not query:
-            lines.append("\nСледующая: <code>.sslist {}</code>".format(page + 1))
+            lines.append("\nСледующая: <code>.save list {}</code>".format(page + 1))
         elif more:
             lines.append("\nПоказано 10 результатов. Уточни запрос.")
-        lines.append("\n<code>.ssget ID</code> · <code>.ssinfo ID</code>")
+        lines.append("\n<code>.save get ID</code> · <code>.save info ID</code>")
         lines.append("<i>Поиск по последним {} сообщениям канала.</i>".format(self.SCAN_LIMIT))
         await utils.answer(message, "\n".join(lines))
 
-    @loader.owner
-    async def sslistcmd(self, message):
+    async def _list_cmd(self, message, arg):
         """[страница] — каталог файлов."""
         try:
-            await self._list(message)
+            await self._list(message, arg)
         except Exception as exc:
             await self._error(message, exc)
 
-    @loader.owner
-    async def ssfindcmd(self, message):
+    async def _find_cmd(self, message, arg):
         """запрос — поиск по имени, описанию, типу и тегам."""
         try:
-            await self._list(message, (utils.get_args_raw(message) or "").strip())
+            await self._list(message, query=arg.strip())
         except Exception as exc:
             await self._error(message, exc)
 
-    @loader.owner
-    async def ssinfocmd(self, message):
+    async def _info(self, message, arg):
         """ID — подробности файла."""
         try:
             await self._saved_only(message)
             entity = await self._entity()
-            msg = await self._record(entity, (utils.get_args_raw(message) or "").strip().lstrip("#"))
+            msg = await self._record(entity, arg.strip().lstrip("#"))
             stamp = msg.date.astimezone(timezone.utc).strftime("%d.%m.%Y %H:%M UTC")
             await utils.answer(message,
                 "☁️ <b>Файл #{}</b>\n{}\n🕓 Добавлен: {}\n"
-                "<code>.ssget {}</code>".format(
+                "<code>.save get {}</code>".format(
                     msg.id, self._esc(msg.raw_text), stamp, msg.id))
         except Exception as exc:
             await self._error(message, exc)
 
-    @loader.owner
-    async def ssgetcmd(self, message):
+    async def _get(self, message, arg):
         """ID — получить файл в Избранное."""
         try:
             await self._saved_only(message)
             entity = await self._entity()
-            msg = await self._record(entity, (utils.get_args_raw(message) or "").strip().lstrip("#"))
+            msg = await self._record(entity, arg.strip().lstrip("#"))
             await self._client.send_file("me", msg.media,
                                          caption="SmartStorage #{}".format(msg.id),
                                          parse_mode=None)
@@ -254,8 +253,7 @@ class SmartStorageMod(loader.Module):
         except Exception as exc:
             await self._error(message, exc)
 
-    @loader.owner
-    async def ssstatscmd(self, message):
+    async def _stats(self, message):
         """Статистика файлового хранилища."""
         try:
             await self._saved_only(message)
@@ -274,19 +272,104 @@ class SmartStorageMod(loader.Module):
         except Exception as exc:
             await self._error(message, exc)
 
-    @loader.owner
-    async def sshelpcmd(self, message):
-        """Справка SmartStorage."""
+    async def _edit(self, message, arg):
+        await self._saved_only(message)
+        parts = arg.split(maxsplit=1)
+        if len(parts) != 2 or not parts[1].strip():
+            raise ValueError("Используй .save edit ID новое описание #тег")
+        async with self._lock:
+            entity = await self._entity()
+            msg = await self._record(entity, parts[0].lstrip("#"))
+            note = " ".join(parts[1].split())[:220]
+            lines = [x for x in msg.raw_text.splitlines() if not x.startswith("📝 ")]
+            lines.append("📝 " + note)
+            await msg.edit("\n".join(lines), parse_mode=None)
+        await utils.answer(message, "✅ Описание файла <code>#{}</code> обновлено".format(msg.id))
+
+    async def _delete(self, message, arg):
+        await self._saved_only(message)
+        parts = arg.split()
+        if not parts or len(parts) > 2 or (len(parts) == 2 and parts[1] != "confirm"):
+            raise ValueError("Используй .save del ID")
+        async with self._lock:
+            entity = await self._entity()
+            msg = await self._record(entity, parts[0].lstrip("#"))
+            if len(parts) == 1:
+                await utils.answer(message,
+                    "⚠️ Удалить <b>{}</b> · <code>#{}</code> из хранилища?\n"
+                    "Для подтверждения: <code>.save del {} confirm</code>".format(
+                        self._esc(self._name(msg)), msg.id, msg.id))
+                return
+            await self._client.delete_messages(entity, [msg.id])
+        await utils.answer(message, "🗑 Файл <code>#{}</code> удалён".format(msg.id))
+
+    async def _link(self, message, arg):
+        await self._saved_only(message)
+        entity = await self._entity()
+        msg = await self._record(entity, arg.strip().lstrip("#"))
+        if not isinstance(entity, types.Channel):
+            raise ValueError("Ссылка t.me/c доступна только для каналов и супергрупп")
+        url = "https://t.me/c/{}/{}".format(entity.id, msg.id)
+        await utils.answer(message, '🔗 <a href="{}">Открыть файл #{}</a>\n'
+                           '<i>Ссылка работает для участников хранилища.</i>'.format(url, msg.id))
+
+    async def _help(self, message):
         await utils.answer(message,
-            "☁️ <b>SmartStorage v1.0.0</b>\n\n"
-            "<code>.sscreate [название]</code> — создать канал\n"
-            "<code>.config SmartStorage</code> — настроить ID\n"
-            "<code>.sssave [описание #теги]</code> — ответом на файл\n"
-            "<code>.sslist [страница]</code> — каталог\n"
-            "<code>.ssfind запрос</code> — поиск\n"
-            "<code>.ssinfo ID</code> — подробности\n"
-            "<code>.ssget ID</code> — получить файл\n"
-            "<code>.ssstats</code> — статистика\n\n"
+            "☁️ <b>SmartStorage v1.1.0</b>\n\n"
+            "<code>.save</code> — ответом на файл сохранить\n"
+            "<code>.save add описание #теги</code> — сохранить с описанием\n"
+            "<code>.save create [название]</code> — создать приватный канал\n"
+            "<code>.save list [страница]</code> — каталог\n"
+            "<code>.save find запрос</code> — поиск\n"
+            "<code>.save info ID</code> — подробности\n"
+            "<code>.save get ID</code> — получить файл в Избранное\n"
+            "<code>.save edit ID описание</code> — изменить описание и теги\n"
+            "<code>.save link ID</code> — ссылка на запись\n"
+            "<code>.save del ID</code> — удалить с подтверждением\n"
+            "<code>.save stats</code> — статистика\n"
+            "<code>.config SmartStorage</code> — настроить канал\n\n"
             "<i>Управление из Избранного. Сохранять можно из других чатов. "
-            "Номер файла — ID сообщения в канале. "
-            "Участники выбранной группы увидят сохранённые файлы.</i>")
+            "Номер файла — ID сообщения в канале.</i>")
+
+    @loader.owner
+    async def savecmd(self, message):
+        """[list/find/get/info/add/edit/del/link/stats/create/help] — файловое хранилище."""
+        raw = (utils.get_args_raw(message) or "").strip()
+        action, _, arg = raw.partition(" ")
+        action = action.lower()
+        arg = arg.strip()
+        try:
+            if not raw:
+                reply = await message.get_reply_message()
+                if self._media(reply):
+                    await self._save(message, "")
+                else:
+                    await self._help(message)
+            elif action == "add":
+                await self._save(message, arg)
+            elif action == "create":
+                await self._create(message, arg)
+            elif action == "list":
+                await self._list_cmd(message, arg)
+            elif action in ("find", "search"):
+                await self._find_cmd(message, arg)
+            elif action == "info":
+                await self._info(message, arg)
+            elif action == "get":
+                await self._get(message, arg)
+            elif action == "edit":
+                await self._edit(message, arg)
+            elif action in ("del", "delete"):
+                await self._delete(message, arg)
+            elif action == "link":
+                await self._link(message, arg)
+            elif action == "stats":
+                await self._stats(message)
+            elif action == "help":
+                await self._help(message)
+            elif self._media(await message.get_reply_message()):
+                await self._save(message, raw)
+            else:
+                raise ValueError("Неизвестная команда. Справка: .save help")
+        except Exception as exc:
+            await self._error(message, exc)
