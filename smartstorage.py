@@ -12,9 +12,8 @@ from .. import loader, utils
 class SmartStorageMod(loader.Module):
     """Личное файловое хранилище Telegram."""
     strings = {"name": "SmartStorage"}
-    VERSION = "1.2.0"
+    VERSION = "1.3.0"
     MARKER = "#SmartStorage"
-    SCAN_LIMIT = 2000
     PAGE_SIZE = 8
     CATEGORIES = {
         "photo": ("🖼", "Фото"), "video": ("🎬", "Видео"),
@@ -136,8 +135,9 @@ class SmartStorageMod(loader.Module):
             raise ValueError("Файл не найден в выбранном хранилище")
         return msg
 
-    async def _scan(self, entity):
-        async for msg in self._client.iter_messages(entity, limit=self.SCAN_LIMIT):
+    async def _scan(self, entity, before=0):
+        # Telethon paginates history internally; never load the entire channel into RAM.
+        async for msg in self._client.iter_messages(entity, limit=None, offset_id=before, wait_time=1):
             if self._ours(msg):
                 yield msg
 
@@ -219,19 +219,34 @@ class SmartStorageMod(loader.Module):
         parts = arg.split()
         category = None
         page = 1
-        if query is None:
+        before = 0
+        if query is not None:
+            query = query.strip()
+            if query.startswith("--before "):
+                cursor = query.split(maxsplit=2)
+                if len(cursor) != 3 or not cursor[1].isdigit():
+                    raise ValueError("Пример: .save find --before 42 zip")
+                before = int(cursor[1])
+                query = cursor[2].strip()
+            if not query:
+                raise ValueError("Напиши .save find название, например .save find zip")
+        else:
             if parts and parts[0].lower() in self.CATEGORIES:
                 category = parts.pop(0).lower()
-            if parts:
-                if len(parts) != 1 or not parts[0].isdigit() or not 1 <= int(parts[0]) <= 250:
+            if len(parts) == 2 and parts[0] == "before" and parts[1].isdigit():
+                before = int(parts[1])
+                if before == 0:
+                    raise ValueError("Номер файла должен быть больше нуля")
+            elif parts:
+                if len(parts) != 1 or not parts[0].isdigit() or int(parts[0]) < 1:
                     raise ValueError("Пример: .save list 2 или .save list archive 2. Категории: .save types")
                 page = int(parts[0])
-        elif not query.strip():
-            raise ValueError("Напиши .save find название, например .save find zip")
+        if not 0 <= before < 2147483648:
+            raise ValueError("Некорректный номер файла")
         start = (page - 1) * self.PAGE_SIZE
         found = []
         count = 0
-        async for msg in self._scan(entity):
+        async for msg in self._scan(entity, before=before):
             if category and self._category(msg) != category:
                 continue
             if query and query.casefold() not in (self._name(msg) + "\n" + msg.raw_text).casefold():
@@ -245,13 +260,12 @@ class SmartStorageMod(loader.Module):
         found = found[:self.PAGE_SIZE]
         label = ("Поиск: " + self._esc(query[:100]) if query else
                  self.CATEGORIES[category][1] if category else "Все файлы")
-        lines = [
-            "☁️ <b>SmartStorage · Каталог</b>",
-            "📂 {} | Страница {}".format(label, page), ""
-        ]
+        location = ("До #" + str(before)) if before else ("Страница " + str(page))
+        lines = ["☁️ <b>SmartStorage · Каталог</b>",
+                 "📂 {} | {}".format(label, location), ""]
         if not found:
-            lines.extend(["📭 <b>Файлов не найдено.</b>",
-                          "Чтобы сохранить файл, ответь на него командой <code>.save</code>."])
+            lines.extend(["📭 <b>Больше файлов не найдено.</b>",
+                          "<code>.save list</code> — в начало каталога"])
         for msg in found:
             icon, kind = self.CATEGORIES[self._category(msg)]
             lines.append("{} <code>#{}</code> · <b>{}</b>\n"
@@ -264,15 +278,20 @@ class SmartStorageMod(loader.Module):
                 lines.append("    📝 <i>{}</i>".format(self._esc(note[:75])))
             lines.append("")
         suffix = (" " + category) if category else ""
-        if page > 1 and not query:
+        if page > 1 and not query and not before:
             lines.append("◀ <code>.save list{} {}</code>".format(suffix, page - 1))
-        if more and not query:
-            lines.append("▶ <code>.save list{} {}</code>".format(suffix, page + 1))
-        elif more:
-            lines.append("Показаны первые 8 результатов. Уточни запрос.")
-        lines.extend(["", "<code>.save get ID</code> — получить файл",
+        if more:
+            last = found[-1].id
+            if query:
+                lines.append("▶ <code>.save find --before {} {}</code>".format(last, self._esc(query)))
+            else:
+                lines.append("▶ <code>.save list{} before {}</code>".format(suffix, last))
+        elif found:
+            lines.append("✓ Конец результатов")
+        lines.extend(["", "<code>.save list</code> — в начало",
+                      "<code>.save get ID</code> — получить файл",
                       "<code>.save types</code> — категории",
-                      "<i>Последние {} сообщений хранилища.</i>".format(self.SCAN_LIMIT)])
+                      "<i>Доступна вся история хранилища.</i>"])
         await utils.answer(message, "\n".join(lines))
 
     async def _types(self, message):
@@ -321,6 +340,7 @@ class SmartStorageMod(loader.Module):
         try:
             await self._saved_only(message)
             entity = await self._entity()
+            await utils.answer(message, "⏳ <b>SmartStorage:</b> подсчитываю файлы во всей истории…")
             count, size = 0, 0
             counts = dict.fromkeys(self.CATEGORIES, 0)
             async for msg in self._scan(entity):
@@ -332,10 +352,10 @@ class SmartStorageMod(loader.Module):
                 "Канал: <b>{}</b>\nID: <code>{}</code>\n"
                 "Файлов: <b>{}</b>\nОбъём: <b>{}</b>\n"
                 "\n<b>По категориям</b>\n{}\n\n"
-                "<i>Статистика последних {} сообщений канала.</i>".format(
+                "<i>Статистика всей доступной истории канала.</i>".format(
                     self._esc(entity.title), tg_utils.get_peer_id(entity), count,
                     self._size(size), "\n".join("{} {} — {}".format(icon, label, counts[key])
-                    for key, (icon, label) in self.CATEGORIES.items()), self.SCAN_LIMIT))
+                    for key, (icon, label) in self.CATEGORIES.items())))
         except Exception as exc:
             await self._error(message, exc)
 
@@ -383,7 +403,7 @@ class SmartStorageMod(loader.Module):
     async def _help(self, message):
         configured = bool(str(self.config["storage_chat"]).strip())
         await utils.answer(message,
-            "☁️ <b>SmartStorage v1.2.0</b>\n"
+            "☁️ <b>SmartStorage v1.3.0</b>\n"
             + ("🟢 Хранилище настроено\n\n" if configured else
                "🟡 Хранилище не настроено\n"
                "В Избранном напиши <code>.save create</code>.\n\n") +
@@ -391,10 +411,10 @@ class SmartStorageMod(loader.Module):
             "<code>.save</code> — ответом на файл\n"
             "<code>.save add исходники #MiMi</code> — с описанием\n\n"
             "<b>📂 Каталог (в Избранном)</b>\n"
-            "<code>.save list</code> — все файлы\n"
+            "<code>.save list</code> — все файлы без лимита истории\n"
             "<code>.save types</code> — категории\n"
             "<code>.save list archive</code> — архивы\n"
-            "<code>.save find zip</code> — поиск\n"
+            "<code>.save find zip</code> — поиск по всей истории\n"
             "<code>.save 42</code> — получить файл №42\n"
             "<code>.save info 42</code> — карточка файла\n\n"
             "<b>⚙️ Управление (в Избранном)</b>\n"
