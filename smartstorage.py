@@ -12,10 +12,16 @@ from .. import loader, utils
 class SmartStorageMod(loader.Module):
     """Личное файловое хранилище Telegram."""
     strings = {"name": "SmartStorage"}
-    VERSION = "1.1.0"
+    VERSION = "1.2.0"
     MARKER = "#SmartStorage"
     SCAN_LIMIT = 2000
-    PAGE_SIZE = 10
+    PAGE_SIZE = 8
+    CATEGORIES = {
+        "photo": ("🖼", "Фото"), "video": ("🎬", "Видео"),
+        "audio": ("🎵", "Аудио"), "archive": ("🗜", "Архивы"),
+        "document": ("📄", "Документы"), "app": ("📦", "Программы"),
+        "other": ("📎", "Другое"),
+    }
 
     def __init__(self):
         self.config = loader.ModuleConfig(
@@ -47,6 +53,31 @@ class SmartStorageMod(loader.Module):
             ext = getattr(file, "ext", None) or ""
             name = "photo" + (ext or ".jpg") if msg.photo else "file" + ext
         return " ".join(str(name).split())[:180]
+
+    def _category(self, msg):
+        name = self._name(msg).lower()
+        mime = getattr(msg.file, "mime_type", "") or ""
+        if getattr(msg, "photo", None) or mime.startswith("image/"):
+            return "photo"
+        if getattr(msg, "video", None) or mime.startswith("video/"):
+            return "video"
+        if getattr(msg, "voice", None) or getattr(msg, "audio", None) or mime.startswith("audio/"):
+            return "audio"
+        if name.endswith((".zip", ".rar", ".7z", ".tar", ".gz", ".xz", ".bz2")):
+            return "archive"
+        if name.endswith((".exe", ".msi", ".apk", ".appx", ".dll", ".jar", ".deb")):
+            return "app"
+        if mime.startswith("text/") or name.endswith((".pdf", ".doc", ".docx", ".xls", ".xlsx", ".ppt", ".pptx", ".txt", ".json", ".md", ".csv", ".py", ".js", ".html")):
+            return "document"
+        return "other"
+
+    @staticmethod
+    def _note(msg):
+        return next((line[2:].strip() for line in (msg.raw_text or "").splitlines()
+                     if line.startswith("📝 ")), "")
+
+    def _stamp(self, msg):
+        return msg.date.astimezone(timezone.utc).strftime("%d.%m.%Y %H:%M UTC")
 
     @staticmethod
     def _media(msg):
@@ -148,11 +179,13 @@ class SmartStorageMod(loader.Module):
             file = reply.file
             mime = getattr(file, "mime_type", None) or ("image/jpeg" if reply.photo else "unknown")
             size = self._size(getattr(file, "size", 0))
+            icon, category = self.CATEGORIES[self._category(reply)]
             note = " ".join(arg.split())[:220]
             caption = (
                 self.MARKER + "\n"
                 "📁 " + name + "\n"
                 "📦 Размер: " + size + "\n"
+                "📂 Категория: " + category + "\n"
                 "🧩 Тип: " + str(mime)[:80] +
                 ("\n📝 " + note if note else "")
             )
@@ -166,26 +199,41 @@ class SmartStorageMod(loader.Module):
                     # The upload succeeded; the message ID remains its catalog number.
                     pass
             await utils.answer(message,
-                "✅ <b>Файл сохранён</b> · <code>#{}</code>".format(saved.id))
+                "✅ <b>Файл сохранён в SmartStorage</b>\n\n"
+                "{} <b>{}</b>\n"
+                "🔖 Номер: <code>#{}</code>\n"
+                "📦 Размер: <b>{}</b>\n"
+                "📂 Категория: {}\n"
+                "☁️ Хранилище: {}\n\n"
+                "<i>В Избранном:</i>\n"
+                "<code>.save get {}</code> — получить\n"
+                "<code>.save list</code> — каталог".format(
+                    icon, self._esc(name), saved.id, self._esc(size),
+                    self._esc(category), self._esc(entity.title), saved.id))
         except Exception as exc:
             await self._error(message, exc)
 
     async def _list(self, message, arg="", query=None):
         await self._saved_only(message)
         entity = await self._entity()
-        raw = arg.strip()
+        parts = arg.split()
+        category = None
         page = 1
         if query is None:
-            if raw:
-                if not raw.isdigit() or not 1 <= int(raw) <= 200:
-                    raise ValueError("Номер страницы: 1–200")
-                page = int(raw)
-        elif not query:
-            raise ValueError("Укажи имя файла, расширение или тег")
+            if parts and parts[0].lower() in self.CATEGORIES:
+                category = parts.pop(0).lower()
+            if parts:
+                if len(parts) != 1 or not parts[0].isdigit() or not 1 <= int(parts[0]) <= 250:
+                    raise ValueError("Пример: .save list 2 или .save list archive 2. Категории: .save types")
+                page = int(parts[0])
+        elif not query.strip():
+            raise ValueError("Напиши .save find название, например .save find zip")
         start = (page - 1) * self.PAGE_SIZE
         found = []
         count = 0
         async for msg in self._scan(entity):
+            if category and self._category(msg) != category:
+                continue
             if query and query.casefold() not in (self._name(msg) + "\n" + msg.raw_text).casefold():
                 continue
             if count >= start:
@@ -195,36 +243,45 @@ class SmartStorageMod(loader.Module):
                 break
         more = len(found) > self.PAGE_SIZE
         found = found[:self.PAGE_SIZE]
+        label = ("Поиск: " + self._esc(query[:100]) if query else
+                 self.CATEGORIES[category][1] if category else "Все файлы")
+        lines = [
+            "☁️ <b>SmartStorage · Каталог</b>",
+            "📂 {} | Страница {}".format(label, page), ""
+        ]
         if not found:
-            await utils.answer(message, "📂 <b>Ничего не найдено.</b>")
-            return
-        lines = ["☁️ <b>SmartStorage | {}</b>".format(
-            "Поиск" if query else "Страница " + str(page)), ""]
+            lines.extend(["📭 <b>Файлов не найдено.</b>",
+                          "Чтобы сохранить файл, ответь на него командой <code>.save</code>."])
         for msg in found:
-            lines.append("<code>#{}</code> · <b>{}</b>\n    <i>{}</i>".format(
-                msg.id, self._esc(self._name(msg)),
-                self._esc(self._size(getattr(msg.file, "size", 0)))))
+            icon, kind = self.CATEGORIES[self._category(msg)]
+            lines.append("{} <code>#{}</code> · <b>{}</b>\n"
+                         "    {} · {}".format(icon, msg.id,
+                         self._esc(self._name(msg)),
+                         self._size(getattr(msg.file, "size", 0)),
+                         msg.date.strftime("%d.%m.%Y")))
+            note = self._note(msg)
+            if note:
+                lines.append("    📝 <i>{}</i>".format(self._esc(note[:75])))
+            lines.append("")
+        suffix = (" " + category) if category else ""
+        if page > 1 and not query:
+            lines.append("◀ <code>.save list{} {}</code>".format(suffix, page - 1))
         if more and not query:
-            lines.append("\nСледующая: <code>.save list {}</code>".format(page + 1))
+            lines.append("▶ <code>.save list{} {}</code>".format(suffix, page + 1))
         elif more:
-            lines.append("\nПоказано 10 результатов. Уточни запрос.")
-        lines.append("\n<code>.save get ID</code> · <code>.save info ID</code>")
-        lines.append("<i>Поиск по последним {} сообщениям канала.</i>".format(self.SCAN_LIMIT))
+            lines.append("Показаны первые 8 результатов. Уточни запрос.")
+        lines.extend(["", "<code>.save get ID</code> — получить файл",
+                      "<code>.save types</code> — категории",
+                      "<i>Последние {} сообщений хранилища.</i>".format(self.SCAN_LIMIT)])
         await utils.answer(message, "\n".join(lines))
 
-    async def _list_cmd(self, message, arg):
-        """[страница] — каталог файлов."""
-        try:
-            await self._list(message, arg)
-        except Exception as exc:
-            await self._error(message, exc)
-
-    async def _find_cmd(self, message, arg):
-        """запрос — поиск по имени, описанию, типу и тегам."""
-        try:
-            await self._list(message, query=arg.strip())
-        except Exception as exc:
-            await self._error(message, exc)
+    async def _types(self, message):
+        await self._saved_only(message)
+        lines = ["📂 <b>Категории SmartStorage</b>", ""]
+        for key, (icon, label) in self.CATEGORIES.items():
+            lines.append("{} <b>{}</b> — <code>.save list {}</code>".format(icon, label, key))
+        lines.append("\n<code>.save list</code> — все файлы")
+        await utils.answer(message, "\n".join(lines))
 
     async def _info(self, message, arg):
         """ID — подробности файла."""
@@ -232,11 +289,17 @@ class SmartStorageMod(loader.Module):
             await self._saved_only(message)
             entity = await self._entity()
             msg = await self._record(entity, arg.strip().lstrip("#"))
-            stamp = msg.date.astimezone(timezone.utc).strftime("%d.%m.%Y %H:%M UTC")
+            stamp = self._stamp(msg)
+            icon, category = self.CATEGORIES[self._category(msg)]
+            details = "\n".join(line for line in msg.raw_text.splitlines()[1:] if not line.startswith("🔖 Номер:") and not line.startswith("📂 Категория:"))
             await utils.answer(message,
-                "☁️ <b>Файл #{}</b>\n{}\n🕓 Добавлен: {}\n"
-                "<code>.save get {}</code>".format(
-                    msg.id, self._esc(msg.raw_text), stamp, msg.id))
+                "☁️ <b>Карточка файла #{}</b>\n\n"
+                "{} Категория: {}\n{}\n🕓 Добавлен: {}\n\n"
+                "<code>.save get {}</code> — получить\n"
+                "<code>.save edit {} описание</code> — изменить описание\n"
+                "<code>.save link {}</code> — ссылка".format(
+                    msg.id, icon, category, self._esc(details), stamp,
+                    msg.id, msg.id, msg.id))
         except Exception as exc:
             await self._error(message, exc)
 
@@ -259,16 +322,20 @@ class SmartStorageMod(loader.Module):
             await self._saved_only(message)
             entity = await self._entity()
             count, size = 0, 0
+            counts = dict.fromkeys(self.CATEGORIES, 0)
             async for msg in self._scan(entity):
+                counts[self._category(msg)] += 1
                 count += 1
                 size += getattr(msg.file, "size", 0) or 0
             await utils.answer(message,
                 "☁️ <b>SmartStorage</b>\n"
                 "Канал: <b>{}</b>\nID: <code>{}</code>\n"
                 "Файлов: <b>{}</b>\nОбъём: <b>{}</b>\n"
+                "\n<b>По категориям</b>\n{}\n\n"
                 "<i>Статистика последних {} сообщений канала.</i>".format(
                     self._esc(entity.title), tg_utils.get_peer_id(entity), count,
-                    self._size(size), self.SCAN_LIMIT))
+                    self._size(size), "\n".join("{} {} — {}".format(icon, label, counts[key])
+                    for key, (icon, label) in self.CATEGORIES.items()), self.SCAN_LIMIT))
         except Exception as exc:
             await self._error(message, exc)
 
@@ -314,26 +381,34 @@ class SmartStorageMod(loader.Module):
                            '<i>Ссылка работает для участников хранилища.</i>'.format(url, msg.id))
 
     async def _help(self, message):
+        configured = bool(str(self.config["storage_chat"]).strip())
         await utils.answer(message,
-            "☁️ <b>SmartStorage v1.1.0</b>\n\n"
-            "<code>.save</code> — ответом на файл сохранить\n"
-            "<code>.save add описание #теги</code> — сохранить с описанием\n"
-            "<code>.save create [название]</code> — создать приватный канал\n"
-            "<code>.save list [страница]</code> — каталог\n"
-            "<code>.save find запрос</code> — поиск\n"
-            "<code>.save info ID</code> — подробности\n"
-            "<code>.save get ID</code> — получить файл в Избранное\n"
-            "<code>.save edit ID описание</code> — изменить описание и теги\n"
-            "<code>.save link ID</code> — ссылка на запись\n"
-            "<code>.save del ID</code> — удалить с подтверждением\n"
-            "<code>.save stats</code> — статистика\n"
-            "<code>.config SmartStorage</code> — настроить канал\n\n"
-            "<i>Управление из Избранного. Сохранять можно из других чатов. "
-            "Номер файла — ID сообщения в канале.</i>")
+            "☁️ <b>SmartStorage v1.2.0</b>\n"
+            + ("🟢 Хранилище настроено\n\n" if configured else
+               "🟡 Хранилище не настроено\n"
+               "В Избранном напиши <code>.save create</code>.\n\n") +
+            "<b>📥 Сохранение</b>\n"
+            "<code>.save</code> — ответом на файл\n"
+            "<code>.save add исходники #MiMi</code> — с описанием\n\n"
+            "<b>📂 Каталог (в Избранном)</b>\n"
+            "<code>.save list</code> — все файлы\n"
+            "<code>.save types</code> — категории\n"
+            "<code>.save list archive</code> — архивы\n"
+            "<code>.save find zip</code> — поиск\n"
+            "<code>.save 42</code> — получить файл №42\n"
+            "<code>.save info 42</code> — карточка файла\n\n"
+            "<b>⚙️ Управление (в Избранном)</b>\n"
+            "<code>.save edit 42 текст</code> — описание\n"
+            "<code>.save link 42</code> — ссылка\n"
+            "<code>.save del 42</code> — удаление с подтверждением\n"
+            "<code>.save stats</code> — объём и статистика\n"
+            "<code>.save create [название]</code> — создать канал\n"
+            "<code>.config SmartStorage</code> — выбрать канал\n\n"
+            "<i>42 — пример номера. Используй номер из каталога.</i>")
 
     @loader.owner
     async def savecmd(self, message):
-        """[list/find/get/info/add/edit/del/link/stats/create/help] — файловое хранилище."""
+        """[list/types/find/get/info/add/edit/del/link/stats/create/help] — файловое хранилище."""
         raw = (utils.get_args_raw(message) or "").strip()
         action, _, arg = raw.partition(" ")
         action = action.lower()
@@ -350,13 +425,17 @@ class SmartStorageMod(loader.Module):
             elif action == "create":
                 await self._create(message, arg)
             elif action == "list":
-                await self._list_cmd(message, arg)
+                await self._list(message, arg)
             elif action in ("find", "search"):
-                await self._find_cmd(message, arg)
+                await self._list(message, query=arg)
+            elif action in ("types", "categories"):
+                await self._types(message)
             elif action == "info":
                 await self._info(message, arg)
             elif action == "get":
                 await self._get(message, arg)
+            elif action.lstrip("#").isdigit() and not arg:
+                await self._get(message, action)
             elif action == "edit":
                 await self._edit(message, arg)
             elif action in ("del", "delete"):
