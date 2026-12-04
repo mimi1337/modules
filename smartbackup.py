@@ -25,7 +25,7 @@ from .. import loader, utils
 class SmartBackupMod(loader.Module):
     """Зашифрованные резервные копии Hikka."""
     strings = {"name": "SmartBackup"}
-    VERSION = "1.0.0"
+    VERSION = "1.1.0"
     MARKER = "#SmartBackupV1"
     MAX_BYTES = 16 * 1024 * 1024
     SECRET_KEYS = re.compile(
@@ -118,7 +118,7 @@ class SmartBackupMod(loader.Module):
     async def _channel(self):
         raw = str(self.config["backup_chat"]).strip()
         if not raw:
-            raise ValueError("Создай канал: .sbackup create")
+            raise ValueError("Создай канал: .bu create")
         try:
             peer = int(raw)
         except ValueError:
@@ -181,7 +181,7 @@ class SmartBackupMod(loader.Module):
 
     async def _read(self, arg):
         if not arg.isdigit() or not 0 < int(arg) < 2147483648:
-            raise ValueError("Укажи ID бэкапа из .sbackup list")
+            raise ValueError("Укажи ID бэкапа из .bu list")
         msg = await self._client.get_messages(await self._channel(), ids=int(arg))
         if not self._valid(msg):
             raise ValueError("Бэкап не найден")
@@ -221,12 +221,12 @@ class SmartBackupMod(loader.Module):
         return manifest, result
 
     @loader.owner
-    async def sbackupcmd(self, message):
+    async def bucmd(self, message):
         """[create/now/list/auto/status/verify/recover/key/help] — резервные копии."""
         try:
             if message.chat_id != self._owner:
                 raise ValueError("Управление только в Избранном")
-            raw = (utils.get_args_raw(message) or "help").strip()
+            raw = (utils.get_args_raw(message) or "now").strip()
             action, _, arg = raw.partition(" ")
             action, arg = action.lower(), arg.strip()
             if action == "create":
@@ -239,10 +239,10 @@ class SmartBackupMod(loader.Module):
                         broadcast=True, megagroup=False))
                     channel = next(c for c in res.chats if isinstance(c, types.Channel))
                     self.config["backup_chat"] = str(tg_utils.get_peer_id(channel))
-                out = "✅ Канал создан. <code>.sbackup now</code> — первый бэкап.\n<code>.sbackup key</code> — где лежит ключ."
+                out = "✅ Канал создан. <code>.bu now</code> — первый бэкап.\n<code>.bu key</code> — где лежит ключ."
             elif action == "now":
                 bid, count, size = await self._backup()
-                out = "✅ <b>Бэкап #{}</b>\n🔒 Зашифрован\n📦 {:.1f} КиБ\n📂 Локальных модулей: {}\n<code>.sbackup verify {}</code>".format(bid, size / 1024, count, bid)
+                out = "✅ <b>Бэкап #{}</b>\n🔒 Зашифрован\n📦 {:.1f} КиБ\n📂 Локальных модулей: {}\n<code>.bu verify {}</code>".format(bid, size / 1024, count, bid)
             elif action == "list":
                 page = int(arg or "1")
                 if page < 1:
@@ -263,10 +263,10 @@ class SmartBackupMod(loader.Module):
                     "🔒 <code>#{}</code> · {} · {:.1f} КиБ".format(m.id, m.date.strftime("%d.%m.%Y %H:%M"), (m.file.size or 0) / 1024)
                     for m in rows[:8]) or "Бэкапов нет")
                 if len(rows) > 8:
-                    out += "\n\n<code>.sbackup list {}</code> — дальше".format(page + 1)
+                    out += "\n\n<code>.bu list {}</code> — дальше".format(page + 1)
             elif action == "auto":
                 if arg not in ("on", "off"):
-                    raise ValueError("Используй .sbackup auto on/off")
+                    raise ValueError("Используй .bu auto on/off")
                 if arg == "on":
                     await self._channel()
                     self._cipher(create=True)
@@ -295,15 +295,15 @@ class SmartBackupMod(loader.Module):
                             f.write(data)
                     out = "✅ Проверенные файлы извлечены локально:\n<code>{}</code>\nРабочая база не изменена. Модули не запущены. После восстановления удали распакованную копию вручную.".format(self._esc(folder))
             else:
-                out = ("☁️ <b>SmartBackup v1.0.0</b>\n\n"
-                       "<code>.sbackup create</code> — создать канал\n"
-                       "<code>.sbackup now</code> — сделать бэкап\n"
-                       "<code>.sbackup list [страница]</code> — история\n"
-                       "<code>.sbackup auto on/off</code> — автобэкап\n"
-                       "<code>.sbackup verify ID</code> — проверить архив\n"
-                       "<code>.sbackup recover ID</code> — извлечь на сервере\n"
-                       "<code>.sbackup key</code> — путь к ключу\n"
-                       "<code>.sbackup status</code> — состояние\n"
+                out = ("☁️ <b>SmartBackup v1.1.0</b>\n\n"
+                       "<code>.bu create</code> — создать канал\n"
+                       "<code>.bu now</code> — сделать бэкап\n"
+                       "<code>.bu list [страница]</code> — история\n"
+                       "<code>.bu auto on/off</code> — автобэкап\n"
+                       "<code>.bu verify ID</code> — проверить архив\n"
+                       "<code>.bu recover ID</code> — извлечь на сервере\n"
+                       "<code>.bu key</code> — путь к ключу\n"
+                       "<code>.bu status</code> — состояние\n"
                        "<code>.config SmartBackup</code> — канал и интервал")
             await utils.answer(message, out)
         except Exception as exc:
