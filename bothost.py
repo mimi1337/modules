@@ -44,6 +44,7 @@ class MiMiBotHostMod(loader.Module):
         self._lock = asyncio.Lock()
         self._runs = {}
         self._web = None
+        self._web_port = None
         self._task = None
 
     async def client_ready(self):
@@ -257,7 +258,7 @@ class MiMiBotHostMod(loader.Module):
         return bool(item and item["proc"].returncode is None)
 
     async def _drain(self, proc, log):
-        # Keep a bounded tail and redact obvious Bot API tokens.
+        # Keep a bounded local tail. Bot API tokens are redacted when displaying logs.
         with log.open("ab") as f:
             while True:
                 chunk = await proc.stdout.read(4096)
@@ -286,6 +287,10 @@ class MiMiBotHostMod(loader.Module):
             str(python), "-u", str(entry), cwd=str(path), env=self._env(),
             stdin=asyncio.subprocess.DEVNULL, stdout=asyncio.subprocess.PIPE,
             stderr=asyncio.subprocess.STDOUT, start_new_session=True)
+        old = self._runs.get(name)
+        if old:
+            old["drain"].cancel()
+            await asyncio.gather(old["drain"], return_exceptions=True)
         self._runs[name] = {"proc": proc, "since": time.time(),
                             "drain": asyncio.create_task(self._drain(proc, log))}
         data["desired"] = True
@@ -346,10 +351,12 @@ class MiMiBotHostMod(loader.Module):
             if parsed.scheme != "https" or not parsed.hostname or parsed.username or parsed.password or parsed.query or parsed.fragment:
                 raise ValueError("web_url должен быть HTTPS URL без пароля и query")
         port = int(self.config["web_port"])
+        if self._web and self._web.returncode is None and self._web_port != port:
+            raise ValueError("Порт изменён. Сначала .bot web stop, затем .bot web")
         binary = shutil.which("code-server")
         if not binary:
             raise ValueError("code-server не установлен. См. README BotHost.")
-        webdir = self.runtime / "web"
+        webdir = self.root / "ide"
         webdir.mkdir(mode=0o700, exist_ok=True)
         config = webdir / "config.yaml"
         if not config.exists():
@@ -358,6 +365,14 @@ class MiMiBotHostMod(loader.Module):
                 f.write("bind-addr: 127.0.0.1:{}\nauth: password\npassword: {}\ncert: false\n".format(port, secrets.token_hex(24)))
         # Explicit bind/auth flags prevent accidental public or passwordless access.
         if self._web is None or self._web.returncode is not None:
+            try:
+                _, writer = await asyncio.wait_for(asyncio.open_connection("127.0.0.1", port), 1)
+            except (OSError, asyncio.TimeoutError):
+                pass
+            else:
+                writer.close()
+                await writer.wait_closed()
+                raise ValueError("Локальный порт занят. Измени web_port в .config.")
             with (webdir / "web.log").open("wb") as log:
                 self._web = await asyncio.create_subprocess_exec(
                     binary, "--config", str(config), "--bind-addr", "127.0.0.1:" + str(port),
@@ -365,8 +380,22 @@ class MiMiBotHostMod(loader.Module):
                     "--extensions-dir", str(webdir / "extensions"), str(self.projects),
                     env=self._env(), cwd=str(self.projects), stdin=asyncio.subprocess.DEVNULL,
                     stdout=log, stderr=asyncio.subprocess.STDOUT, start_new_session=True)
-            await asyncio.sleep(2)
-            if self._web.returncode is not None:
+            self._web_port = port
+            ready = False
+            for _ in range(30):
+                if self._web.returncode is not None:
+                    break
+                try:
+                    _, writer = await asyncio.wait_for(asyncio.open_connection("127.0.0.1", port), 1)
+                    writer.close()
+                    await writer.wait_closed()
+                    ready = True
+                    break
+                except (OSError, asyncio.TimeoutError):
+                    await asyncio.sleep(0.5)
+            if not ready:
+                await self._terminate(self._web)
+                self._web = None
                 raise ValueError("code-server не запустился. Лог: " + str(webdir / "web.log"))
         base = url or "http://127.0.0.1:{}".format(port)
         link = base.rstrip("/") + "/?" + urlencode({"folder": str(folder)})
