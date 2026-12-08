@@ -26,7 +26,7 @@ from .. import loader, utils
 class MiMiBotHostMod(loader.Module):
     """Личный хостинг доверенных Python-проектов и VS Code Web."""
     strings = {"name": "BotHost"}
-    VERSION = "1.1.0"
+    VERSION = "1.2.0"
     LIMIT = 32 * 1024 * 1024
     LOG_LIMIT = 1024 * 1024
     NAME = re.compile(r"[a-zA-Z0-9][a-zA-Z0-9_-]{0,39}\Z")
@@ -36,6 +36,7 @@ class MiMiBotHostMod(loader.Module):
     def __init__(self):
         self.config = loader.ModuleConfig(
             loader.ConfigValue("web_url", "", "HTTPS URL reverse proxy для VS Code. Пусто = SSH-туннель."),
+            loader.ConfigValue("docker_bind", False, "Для Docker с портом 127.0.0.1:8765:8765. Не публикуй IDE напрямую в интернет.", validator=loader.validators.Boolean()),
             loader.ConfigValue("web_port", 8765, "Локальный порт code-server.",
                                validator=loader.validators.Integer(minimum=1024, maximum=65535)),
             loader.ConfigValue("max_projects", 20, "Максимум проектов.",
@@ -45,6 +46,7 @@ class MiMiBotHostMod(loader.Module):
         self._runs = {}
         self._web = None
         self._web_port = None
+        self._web_bind = None
         self._task = None
 
     async def client_ready(self):
@@ -351,7 +353,8 @@ class MiMiBotHostMod(loader.Module):
             if parsed.scheme != "https" or not parsed.hostname or parsed.username or parsed.password or parsed.query or parsed.fragment:
                 raise ValueError("web_url должен быть HTTPS URL без пароля и query")
         port = int(self.config["web_port"])
-        if self._web and self._web.returncode is None and self._web_port != port:
+        bind = "0.0.0.0" if self.config["docker_bind"] else "127.0.0.1"
+        if self._web and self._web.returncode is None and (self._web_port != port or self._web_bind != bind):
             raise ValueError("Порт изменён. Сначала .bot web stop, затем .bot web")
         binary = shutil.which("code-server")
         if not binary:
@@ -375,12 +378,13 @@ class MiMiBotHostMod(loader.Module):
                 raise ValueError("Локальный порт занят. Измени web_port в .config.")
             with (webdir / "web.log").open("wb") as log:
                 self._web = await asyncio.create_subprocess_exec(
-                    binary, "--config", str(config), "--bind-addr", "127.0.0.1:" + str(port),
+                    binary, "--config", str(config), "--bind-addr", bind + ":" + str(port),
                     "--auth", "password", "--user-data-dir", str(webdir / "data"),
                     "--extensions-dir", str(webdir / "extensions"), str(self.projects),
                     env=self._env(), cwd=str(self.projects), stdin=asyncio.subprocess.DEVNULL,
                     stdout=log, stderr=asyncio.subprocess.STDOUT, start_new_session=True)
             self._web_port = port
+            self._web_bind = bind
             ready = False
             for _ in range(30):
                 if self._web.returncode is not None:
@@ -542,7 +546,7 @@ class MiMiBotHostMod(loader.Module):
                             self.set("projects_v1", db)
                             out = "✅ Проект удалён"
                 else:
-                    out = ("🖥 <b>MiMi BotHost v1.1</b>\n\n"
+                    out = ("🖥 <b>MiMi BotHost v1.2</b>\n\n"
                            "<code>.bot web [NAME]</code> — VS Code\n"
                            "<code>.bot web stop</code> — закрыть IDE\n"
                            "<code>.bot create NAME</code> — новый проект\n"
