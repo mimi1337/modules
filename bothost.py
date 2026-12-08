@@ -26,7 +26,7 @@ from .. import loader, utils
 class MiMiBotHostMod(loader.Module):
     """Личный хостинг доверенных Python-проектов и VS Code Web."""
     strings = {"name": "BotHost"}
-    VERSION = "1.0.0"
+    VERSION = "1.1.0"
     LIMIT = 32 * 1024 * 1024
     LOG_LIMIT = 1024 * 1024
     NAME = re.compile(r"[a-zA-Z0-9][a-zA-Z0-9_-]{0,39}\Z")
@@ -355,7 +355,7 @@ class MiMiBotHostMod(loader.Module):
             raise ValueError("Порт изменён. Сначала .bot web stop, затем .bot web")
         binary = shutil.which("code-server")
         if not binary:
-            raise ValueError("code-server не установлен. См. README BotHost.")
+            raise ValueError("code-server не установлен в окружении Hikka. Установи его по https://coder.com/docs/code-server/install и проверь PATH.")
         webdir = self.root / "ide"
         webdir.mkdir(mode=0o700, exist_ok=True)
         config = webdir / "config.yaml"
@@ -441,8 +441,8 @@ class MiMiBotHostMod(loader.Module):
     async def botcmd(self, message):
         """[web/create/add/git/deps/start/stop/restart/list/info/logs/entry/autostart/autorestart/update/export/delete]"""
         try:
-            if message.chat_id != self._owner or not message.out:
-                raise ValueError("Управление только из Избранного владельца")
+            if not message.out or message.sender_id != self._owner:
+                raise ValueError("Управление доступно только владельцу аккаунта")
             raw = (utils.get_args_raw(message) or "help").strip()
             action, _, rest = raw.partition(" ")
             action, rest = action.lower(), rest.strip()
@@ -542,7 +542,7 @@ class MiMiBotHostMod(loader.Module):
                             self.set("projects_v1", db)
                             out = "✅ Проект удалён"
                 else:
-                    out = ("🖥 <b>MiMi BotHost v1.0</b>\n\n"
+                    out = ("🖥 <b>MiMi BotHost v1.1</b>\n\n"
                            "<code>.bot web [NAME]</code> — VS Code\n"
                            "<code>.bot web stop</code> — закрыть IDE\n"
                            "<code>.bot create NAME</code> — новый проект\n"
@@ -560,7 +560,11 @@ class MiMiBotHostMod(loader.Module):
                            "<code>.bot delete NAME</code> — удалить\n"
                            "<code>.config BotHost</code> — веб-настройки\n\n"
                            "<i>Только доверенный код. venv не является песочницей.</i>")
-            await utils.answer(message, out)
+            if action in ("web", "logs") and not (action == "web" and rest == "stop") and message.chat_id != self._owner:
+                await self._client.send_message("me", out, parse_mode="html", link_preview=False)
+                await utils.answer(message, "✅ Результат отправлен в Избранное (приватные данные).")
+            else:
+                await utils.answer(message, out)
         except Exception as exc:
             reason = str(exc) if isinstance(exc, ValueError) else type(exc).__name__
             await utils.answer(message, "❌ <b>BotHost:</b> " + self._esc(self.TOKEN.sub("[TOKEN]", reason)))
