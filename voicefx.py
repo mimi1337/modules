@@ -19,7 +19,7 @@ from .. import loader, utils
 class VoiceFXMod(loader.Module):
     """Мужской и женский голос через ElevenLabs или Chatterbox."""
     strings = {"name": "VoiceFX"}
-    VERSION = "1.0.0"
+    VERSION = "1.1.0"
     MAX_INPUT = 8 * 1024 * 1024
     MAX_OUTPUT = 16 * 1024 * 1024
     VOICES = {
@@ -34,6 +34,10 @@ class VoiceFXMod(loader.Module):
         self.config = loader.ModuleConfig(
             loader.ConfigValue("provider", "eleven", "Провайдер: eleven или fal. fal тарифицируется отдельно.",
                                validator=loader.validators.Choice(["eleven", "fal"])),
+            loader.ConfigValue("tts_gender", "female", "Голос для озвучки текста по умолчанию.",
+                               validator=loader.validators.Choice(["male", "female"])),
+            loader.ConfigValue("tts_destination", "chat", "Куда отправлять озвучку: chat — текущий чат, saved — Избранное.",
+                               validator=loader.validators.Choice(["chat", "saved"])),
             loader.ConfigValue("eleven_key", "", "API-ключ ElevenLabs.",
                                validator=loader.validators.Hidden()),
             loader.ConfigValue("fal_key", "", "API-ключ fal.ai.",
@@ -111,6 +115,9 @@ class VoiceFXMod(loader.Module):
             await self._status(response, "fal.ai")
             import json
             obj = json.loads(await self._read(response, 1024 * 1024))
+        return await self._fal_audio(http, obj)
+
+    async def _fal_audio(self, http, obj):
         url = obj.get("audio", {}).get("url", "")
         parsed = urlsplit(url)
         host = parsed.hostname or ""
@@ -121,6 +128,67 @@ class VoiceFXMod(loader.Module):
         async with http.get(url, allow_redirects=False) as response:
             await self._status(response, "fal.ai audio")
             return await self._read(response, self.MAX_OUTPUT)
+
+    async def _tts_eleven(self, http, text, voice):
+        key = str(self.config["eleven_key"]).strip()
+        if not key:
+            raise ValueError("Укажи eleven_key в .config VoiceFX")
+        async with http.post(
+            "https://api.elevenlabs.io/v1/text-to-speech/" + voice,
+            params={"output_format": "mp3_44100_128"},
+            headers={"xi-api-key": key},
+            json={"text": text, "model_id": "eleven_multilingual_v2"},
+            allow_redirects=False
+        ) as response:
+            await self._status(response, "ElevenLabs TTS")
+            return await self._read(response, self.MAX_OUTPUT)
+
+    async def _tts_fal(self, http, text, voice):
+        if not self.config["allow_paid_fal"]:
+            raise ValueError("fal.ai платный. Разреши allow_paid_fal в .config VoiceFX")
+        key = str(self.config["fal_key"]).strip()
+        if not key:
+            raise ValueError("Укажи fal_key в .config VoiceFX")
+        async with http.post(
+            "https://fal.run/resemble-ai/chatterboxhd/text-to-speech",
+            json={"text": text, "voice": voice, "high_quality_audio": False},
+            headers={"Authorization": "Key " + key}, allow_redirects=False
+        ) as response:
+            await self._status(response, "fal.ai TTS")
+            import json
+            obj = json.loads(await self._read(response, 1024 * 1024))
+        return await self._fal_audio(http, obj)
+
+    async def _speak(self, message, text, gender):
+        text = text.strip()
+        if not text or len(text) > 1000:
+            raise ValueError("Введи текст от 1 до 1000 символов")
+        if not shutil.which("ffmpeg"):
+            raise ValueError("FFmpeg не найден в окружении Hikka")
+        provider = str(self.config["provider"])
+        voice = self._choose(provider, gender)
+        destination = "me" if self.config["tts_destination"] == "saved" else message.chat_id
+        async with self._lock:
+            timeout = aiohttp.ClientTimeout(total=180, connect=15)
+            async with aiohttp.ClientSession(timeout=timeout) as http:
+                if provider == "eleven":
+                    result = await self._tts_eleven(http, text, voice)
+                else:
+                    result = await self._tts_fal(http, text, voice)
+            with tempfile.TemporaryDirectory(prefix="voicefx-tts-") as folder:
+                p = Path(folder)
+                (p / "output").write_bytes(result)
+                await self._ffmpeg([
+                    "-i", str(p / "output"), "-vn", "-ac", "1", "-ar", "48000",
+                    "-c:a", "libopus", "-b:a", "48k", str(p / "voice.ogg")])
+                audio = io.BytesIO((p / "voice.ogg").read_bytes())
+                audio.name = "voicefx.ogg"
+                sent = await self._client.send_file(
+                    destination, audio, voice_note=True,
+                    caption="VoiceFX · AI", parse_mode=None)
+            self.set("last_v1", {"provider": provider, "voice": voice,
+                                 "id": sent.id, "rated": False})
+        await utils.answer(message, "✅ Озвучено" + (" · в Избранном" if destination == "me" else ""))
 
     async def _ffmpeg(self, args):
         proc = await asyncio.create_subprocess_exec(
@@ -186,13 +254,26 @@ class VoiceFXMod(loader.Module):
 
     @loader.owner
     async def fxcmd(self, message):
-        """male/female [eleven/fal] | good/bad | stats | reset | help."""
+        """Текст → голос; male/female [текст или провайдер]; good/bad; stats; help."""
         if not message.out or message.sender_id != self._owner:
             return
-        parts = (utils.get_args_raw(message) or "help").strip().lower().split()
-        action = parts[0] if parts else "help"
+        raw = (utils.get_args_raw(message) or "help").strip()
+        head = raw.split(maxsplit=1)
+        action = head[0].lower() if head else "help"
+        rest = head[1] if len(head) == 2 else ""
+        parts = raw.lower().split()
         try:
+            if action == "tts":
+                head = rest.split(maxsplit=1)
+                if head and head[0].lower() in ("male", "female"):
+                    await self._speak(message, head[1] if len(head) == 2 else "", head[0].lower())
+                else:
+                    await self._speak(message, rest, str(self.config["tts_gender"]))
+                return
             if action in ("male", "female"):
+                if rest and rest.lower() not in self.VOICES:
+                    await self._speak(message, rest, action)
+                    return
                 provider = parts[1] if len(parts) == 2 else str(self.config["provider"])
                 if provider not in self.VOICES or len(parts) > 2:
                     raise ValueError("Провайдер: eleven или fal")
@@ -224,8 +305,14 @@ class VoiceFXMod(loader.Module):
                     self.set("ratings_v1", {})
                     self.set("last_v1", {})
                 out = "✅ Оценки сброшены"
-            else:
-                out = ("🎙 <b>VoiceFX v1.0</b>\n\n"
+            elif action == "help" and not rest:
+                out = ("🎙 <b>VoiceFX v1.1</b>\n\n"
+                       "<b>Озвучка текста</b>\n"
+                       "<code>.fx Привет, как дела?</code>\n"
+                       "<code>.fx male Привет!</code>\n"
+                       "<code>.fx female Привет!</code>\n"
+                       "<code>.fx tts текст</code> — явная озвучка\n\n"
+                       "<b>Изменение голосовых (ответом)</b>\n"
                        "<code>.fx male</code> — мужской голос\n"
                        "<code>.fx female</code> — женский голос\n"
                        "<code>.fx male eleven</code> — ElevenLabs\n"
@@ -234,7 +321,10 @@ class VoiceFXMod(loader.Module):
                        "<code>.fx stats</code> · <code>.fx reset</code>\n"
                        "<code>.config VoiceFX</code> — ключи и настройки\n\n"
                        "Ответь на своё аудио. Оно отправится выбранному API. "
-                       "Результат приходит в Избранное. Адаптация хранит только оценки, не аудио.")
+                       "Преобразованные голосовые приходят в Избранное. Озвучка текста — в текущий чат или Избранное (tts_destination). Адаптация хранит только оценки.")
+            else:
+                await self._speak(message, raw, str(self.config["tts_gender"]))
+                return
             await utils.answer(message, out)
         except Exception as exc:
             reason = str(exc) if isinstance(exc, ValueError) else type(exc).__name__
