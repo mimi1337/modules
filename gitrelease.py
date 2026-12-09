@@ -19,7 +19,7 @@ from urllib.parse import quote, urlsplit
 import aiohttp
 from .. import loader, utils
 
-__version__ = (2, 0, 0)
+__version__ = (2, 1, 0)
 
 
 @loader.tds
@@ -168,12 +168,8 @@ class GitReleaseMod(loader.Module):
             raise ValueError("GitHub не вернул SHA коммита; проверь репозиторий")
         return "✅ Файл добавлен", "https://github.com/" + repo + "/blob/" + sha + "/" + encoded, sha[:8]
 
-    async def _private_result(self, message, body):
-        if message.chat_id == self._owner:
-            await utils.answer(message, html.escape(body))
-        else:
-            await self._client.send_message("me", body, parse_mode=None)
-            await utils.answer(message, "✅ GitRelease: результат в Избранном.")
+    async def _chat_result(self, message, body):
+        await utils.answer(message, html.escape(body))
 
     def _own_repo_name(self, login, value):
         name = self._repo(value if "/" in value else login + "/" + value)
@@ -218,7 +214,7 @@ class GitReleaseMod(loader.Module):
                         lines.append(".git repos " + str(page + 1))
                     if len(lines) == 1:
                         lines.append("На этой странице нет репозиториев.")
-                    await self._private_result(message, "\n".join(lines))
+                    await self._chat_result(message, "\n".join(lines))
                     return
                 if action == "create":
                     if len(args) not in (1, 2) or (len(args) == 2 and args[1] not in ("private", "public")):
@@ -228,7 +224,7 @@ class GitReleaseMod(loader.Module):
                     obj = await self._request(http, "POST", self.API + "/user/repos", (201,),
                         json={"name": args[0], "private": len(args) == 1 or args[1] == "private",
                               "auto_init": True})
-                    await self._private_result(message, "✅ Создан: " + obj["full_name"] + "\n" + obj["html_url"])
+                    await self._chat_result(message, "✅ Создан: " + obj["full_name"] + "\n" + obj["html_url"])
                     return
                 if action == "cancel":
                     if args:
@@ -240,11 +236,11 @@ class GitReleaseMod(loader.Module):
                     if len(args) != 1:
                         raise ValueError("Синтаксис: .git confirm КОД")
                     p = self._pending_repo_change
-                    if message.chat_id != self._owner:
-                        raise ValueError("Подтверждай в Избранном.")
                     if not p or time.monotonic() > p["expires"] or p["token"] != self._token_hash():
                         self._pending_repo_change = None
                         raise ValueError("Нет действующего подтверждения.")
+                    if message.chat_id != p["chat_id"]:
+                        raise ValueError("Подтверждай в том же чате, где запрошена операция.")
                     if not secrets.compare_digest(args[0], p["code"]):
                         raise ValueError("Неверный код подтверждения.")
                     self._pending_repo_change = None
@@ -260,7 +256,7 @@ class GitReleaseMod(loader.Module):
                     else:
                         obj = await self._request(http, "PATCH", url, json={"private": False})
                         result = "✅ Репозиторий открыт: " + obj["full_name"]
-                    await self._private_result(message, result)
+                    await self._chat_result(message, result)
                     return
                 expected = 2 if action in ("rename", "desc") else 1
                 if len(args) != expected:
@@ -269,7 +265,7 @@ class GitReleaseMod(loader.Module):
                 repo = info["full_name"]
                 url = self.API + "/repos/" + repo
                 if action == "info":
-                    await self._private_result(message, "\n".join([
+                    await self._chat_result(message, "\n".join([
                         repo, "🔒 Private" if info.get("private") else "🌐 Public",
                         "Ветка: " + str(info.get("default_branch")),
                         "Архив: " + str(bool(info.get("archived"))),
@@ -279,7 +275,7 @@ class GitReleaseMod(loader.Module):
                 if action == "use":
                     self.config["repo"] = repo
                     self.config["branch"] = ""
-                    await self._private_result(message, "✅ Выбран репозиторий " + repo)
+                    await self._chat_result(message, "✅ Выбран репозиторий " + repo)
                     return
                 if not info.get("permissions", {}).get("admin"):
                     raise ValueError("Для изменения нужны права администратора.")
@@ -288,12 +284,13 @@ class GitReleaseMod(loader.Module):
                     self._pending_repo_change = {
                         "repo": repo, "id": info["id"], "action": action, "code": code,
                         "token": self._token_hash(), "expires": time.monotonic() + 120,
+                        "chat_id": message.chat_id,
                     }
                     warning = ("Будет удалён весь репозиторий, включая историю и релизы."
                                if action == "delete" else
                                "Содержимое и история репозитория станут общедоступными.")
-                    await self._private_result(message, "⚠️ " + repo + "\n" + warning +
-                        "\nПодтверждение в течение 120 секунд:\n.git confirm " + code +
+                    await self._chat_result(message, "⚠️ " + repo + "\n" + warning +
+                        "\nПодтверждение в этом чате в течение 120 секунд:\n.git confirm " + code +
                         "\nОтмена: .git cancel")
                     return
                 if action == "rename":
@@ -313,7 +310,7 @@ class GitReleaseMod(loader.Module):
                 obj = await self._request(http, "PATCH", url, json=payload)
                 if action == "rename" and str(self.config["repo"]).casefold() == repo.casefold():
                     self.config["repo"] = obj["full_name"]
-                await self._private_result(message, "✅ Настройки обновлены: " + obj["full_name"] + "\n" + obj["html_url"])
+                await self._chat_result(message, "✅ Настройки обновлены: " + obj["full_name"] + "\n" + obj["html_url"])
 
     @loader.owner
     async def gitcmd(self, message):
@@ -328,7 +325,7 @@ class GitReleaseMod(loader.Module):
                 return
             if action == "help":
                 await utils.answer(message,
-                    "📦 <b>GitRelease v2.0</b>\n\n"
+                    "📦 <b>GitRelease v2.1</b>\n\n"
                     "<code>.git repos [page]</code> — список своих репозиториев\n"
                     "<code>.git create NAME [private/public]</code> — создать\n"
                     "<code>.git info NAME</code> · <code>.git use NAME</code>\n"
@@ -345,7 +342,7 @@ class GitReleaseMod(loader.Module):
                     "<code>.git status</code> — проверка доступа\n"
                     "<code>.config GitRelease</code> — настройки\n\n"
                     "Ответь на файл. Загружай только то, что разрешено публиковать. "
-                    "Лимит: релиз 100 МиБ, коммит 10 МиБ. Существующие файлы не перезаписываются.")
+                    "Лимит: релиз 100 МиБ, коммит 10 МиБ. Существующие файлы не перезаписываются. Результаты видны в текущем чате, включая названия приватных репозиториев.")
                 return
             if action not in ("release", "file", "status"):
                 raise ValueError("Неизвестная команда. .git help")
@@ -392,15 +389,7 @@ class GitReleaseMod(loader.Module):
                         else:
                             result = await self._file(http, repo, branch, name, path, positional[0] if positional else "")
                     title, url, ref = result
-                    # Keep private repository and draft URLs out of public chat.
-                    if visibility == "private" or (action == "release" and title.endswith("создан")):
-                        await self._client.send_message("me", title + "\n" + repo + "\n" + name + "\n" + ref + "\n" + url, parse_mode=None)
-                        await utils.answer(message, title + ". Ссылка в Избранном.")
-                    else:
-                        await utils.answer(message, html.escape(title) + "\n📄 <code>" + html.escape(name) + "</code>\n<a href=\"" + html.escape(url, quote=True) + "\">Открыть GitHub</a>")
+                    await self._chat_result(message, title + "\n" + repo + "\n" + name + "\n" + ref + "\n" + url)
         except Exception as exc:
             reason = str(exc) if isinstance(exc, ValueError) else type(exc).__name__
-            if "https://github.com/" in reason:
-                await self._client.send_message("me", "GitRelease: " + reason, parse_mode=None)
-                reason = "Проверь черновик: подробности в Избранном."
             await utils.answer(message, "❌ <b>GitRelease:</b> " + html.escape(reason))
