@@ -15,10 +15,10 @@ import zipfile
 from pathlib import Path
 from urllib.parse import urlsplit, unquote
 
-from aiohttp import web
+from aiohttp import web, ClientSession, ClientTimeout
 from .. import loader, utils
 
-__version__ = (2, 0, 0)
+__version__ = (2, 1, 0)
 
 PAGE = r"""<!doctype html><html lang="ru"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>MiMi JDec</title><style>
 *{box-sizing:border-box}body{margin:0;background:#101318;color:#d3dae5;font:14px system-ui;height:100vh;display:flex;flex-direction:column}header{display:flex;align-items:center;gap:12px;padding:12px 18px;border-bottom:1px solid #2c3340;background:#171b22;flex-wrap:wrap}b{font-size:17px;color:#fff}.tag{color:#8cb9ff;font-size:12px}#status{color:#94a3b8;margin-left:auto}button,input{background:#202631;color:inherit;border:1px solid #343d4c;border-radius:6px;padding:8px;font:inherit}button{cursor:pointer}button:hover{background:#334155}main{display:flex;flex:1;min-height:0}aside{width:310px;min-width:180px;max-width:44vw;resize:horizontal;overflow:auto;border-right:1px solid #303744;padding:10px}aside input{width:100%;margin:5px 0}details{padding-left:12px}summary{cursor:pointer;color:#9bb1cd;padding:4px} .file{display:block;border:0;background:none;width:100%;text-align:left;font:13px monospace;overflow-wrap:anywhere;padding:5px}.file.active{background:#243a59;color:#a9d0ff}section{flex:1;min-width:0;display:flex;flex-direction:column}#tabs{display:flex;overflow:auto;background:#171b22;min-height:38px}#tabs button{border-radius:0;white-space:nowrap}#tabs .active{border-bottom:2px solid #60a5fa}#crumb{padding:9px;color:#9ca9bc;border-bottom:1px solid #303744;overflow-wrap:anywhere}#viewer{flex:1;overflow:auto;padding:12px 0;font:13px/1.65 ui-monospace,Consolas,monospace;white-space:pre;tab-size:4}.line{display:flex;min-width:max-content}.ln{display:inline-block;min-width:62px;color:#64748b;text-align:right;padding-right:18px;user-select:none}.kw{color:#c792ea}.str{color:#b5d99c}.num{color:#f0b479}.comment{color:#81909f}#hits{max-height:220px;overflow:auto}#hits button{display:block;width:100%;text-align:left;font-size:12px;overflow-wrap:anywhere}footer{padding:6px 12px;color:#94a3b8;border-top:1px solid #303744;font-size:12px}@media(max-width:600px){aside{width:38vw;min-width:120px}header{padding:8px}.ln{min-width:36px;padding-right:6px}}
@@ -56,7 +56,7 @@ class MiMiJDecMod(loader.Module):
     MAX_INPUT = 32 * 1024 * 1024
     MAX_EXPANDED = 128 * 1024 * 1024
     MAX_SOURCE = 1024 * 1024
-    TTL = 3600
+    COOKIE_MAX_AGE = 365 * 24 * 3600
 
     def __init__(self):
         self.config = loader.ModuleConfig(
@@ -75,7 +75,7 @@ class MiMiJDecMod(loader.Module):
         self._job_data = None
         self._worker = None
         self._generation = 0
-        self._expires = 0
+        self._health_id = ""
 
     async def client_ready(self):
         self._owner = (await self._client.get_me()).id
@@ -83,11 +83,11 @@ class MiMiJDecMod(loader.Module):
     @web.middleware
     async def _auth(self, request, handler):
         try:
-            if request.path == "/" and request.method == "GET":
+            if request.path in ("/", "/healthz") and request.method == "GET":
                 response = await handler(request)
             elif request.path == "/api/auth" and request.method == "POST":
                 response = await handler(request)
-            elif not self._session or not secrets.compare_digest(request.cookies.get("jdec_session", "").encode(), self._session.encode()) or time.monotonic() > self._expires:
+            elif not self._session or not secrets.compare_digest(request.cookies.get("jdec_session", "").encode(), self._session.encode()):
                 response = web.Response(status=401, text="Session expired. Run .java start.")
             else:
                 response = await handler(request)
@@ -104,14 +104,30 @@ class MiMiJDecMod(loader.Module):
 
     async def _login(self, request):
         supplied = request.headers.get("X-JDec-Token", "")
-        if not self._token or time.monotonic() > self._expires or not secrets.compare_digest(supplied.encode(), self._token.encode()):
+        if not self._token or not secrets.compare_digest(supplied.encode(), self._token.encode()):
             raise web.HTTPUnauthorized(text="Link used or expired. Run .java start.")
         self._token = ""
         self._session = secrets.token_urlsafe(32)
         response = web.json_response({"ok": True})
         response.set_cookie("jdec_session", self._session, secure=True, httponly=True,
-                            samesite="Strict", max_age=self.TTL, path="/")
+                            samesite="Strict", max_age=self.COOKIE_MAX_AGE, path="/")
         return response
+
+    async def _health(self, request):
+        return web.Response(text=self._health_id)
+
+    async def _probe(self, url, attempts=1):
+        async with ClientSession(timeout=ClientTimeout(total=5), trust_env=False) as client:
+            for i in range(attempts):
+                try:
+                    async with client.get(url + "/healthz", allow_redirects=False) as response:
+                        if response.status == 200 and await response.text() == self._health_id:
+                            return True
+                except Exception:
+                    pass
+                if i + 1 < attempts:
+                    await asyncio.sleep(1)
+        return False
 
     async def _page(self, request):
         return web.Response(text=PAGE, content_type="text/html")
@@ -135,7 +151,9 @@ class MiMiJDecMod(loader.Module):
 
     async def _start(self):
         if self._runner and (not self._tunnel or self._tunnel.returncode is None):
-            return
+            if await self._probe(self._origin_url):
+                return
+            raise ValueError("Web is running but public URL is unreachable. Check .java status; use .java stop before restarting.")
         await self._stop()
         if not shutil.which("java") or not Path(str(self.config["vineflower"])).is_file():
             raise ValueError("Install Java and Vineflower first")
@@ -147,7 +165,9 @@ class MiMiJDecMod(loader.Module):
         elif not shutil.which("cloudflared"):
             raise ValueError("cloudflared not installed; install official package inside Hikka")
         app = web.Application(middlewares=[self._auth], client_max_size=self.MAX_INPUT)
+        self._health_id = secrets.token_hex(16)
         app.router.add_get("/", self._page)
+        app.router.add_get("/healthz", self._health)
         app.router.add_post("/api/auth", self._login)
         app.router.add_post("/api/upload", self._upload)
         app.router.add_get("/api/{action}", self._api)
@@ -156,6 +176,8 @@ class MiMiJDecMod(loader.Module):
         self._runner = runner
         try:
             await web.TCPSite(runner, "127.0.0.1", self.config["port"]).start()
+            if not await self._probe("http://127.0.0.1:" + str(self.config["port"])):
+                raise ValueError("Local web server health check failed")
             if not origin:
                 self._tunnel = await asyncio.create_subprocess_exec(
                     shutil.which("cloudflared"), "tunnel", "--no-autoupdate",
@@ -164,6 +186,8 @@ class MiMiJDecMod(loader.Module):
                 ready = asyncio.get_running_loop().create_future()
                 self._reader = asyncio.create_task(self._read_tunnel(self._tunnel, ready))
                 origin = await asyncio.wait_for(ready, 35)
+            if not await self._probe(origin, attempts=8):
+                raise ValueError("Public HTTPS endpoint is not reachable. Check hosting/tunnel logs and network policy.")
             self._origin_url = origin
         except BaseException:
             await self._stop()
@@ -172,7 +196,6 @@ class MiMiJDecMod(loader.Module):
     async def _stop(self):
         self._token = self._session = self._origin_url = ""
         self._generation += 1
-        self._expires = 0
         if self._tunnel:
             if self._tunnel.returncode is None:
                 with contextlib.suppress(ProcessLookupError):
@@ -363,10 +386,9 @@ class MiMiJDecMod(loader.Module):
                     self._token = secrets.token_urlsafe(32)
                     self._session = ""
                     self._generation += 1
-                    self._expires = time.monotonic() + self.TTL
                     url = self._origin_url + "/#" + self._token
                     await message.edit("☕ <b>MiMi JDec</b>\n<a href=\"" + html.escape(url, quote=True) +
-                        "\">Open Java Studio</a>\nОдноразовая ссылка · 60 минут\nЗагрузи JAR в браузере.\n"
+                        "\">Open Java Studio</a>\nОдноразовая ссылка · доступ до .java stop\nЗагрузи JAR в браузере.\n"
                         "Не пересылай ссылку. <code>.java stop</code> — закрыть.", parse_mode="html", link_preview=False)
                 elif action == "stop":
                     await self._stop()
@@ -378,7 +400,11 @@ class MiMiJDecMod(loader.Module):
                     await utils.answer(message, "✅ Project cleared")
                 elif action == "status":
                     running = bool(self._runner and (not self._tunnel or self._tunnel.returncode is None))
+                    local_ok = bool(self._runner and await self._probe("http://127.0.0.1:" + str(self.config["port"])))
+                    public_ok = bool(running and self._origin_url and await self._probe(self._origin_url))
                     await utils.answer(message, "☕ <b>MiMi JDec</b>\nWeb: " + ("Running" if running else "Stopped") +
+                        "\nLocal HTTP: " + ("OK" if local_ok else "Unavailable") +
+                        "\nPublic HTTPS: " + ("OK" if public_ok else "Unavailable") +
                         "\nJava: " + ("OK" if shutil.which("java") else "Missing") +
                         "\nVineflower: " + ("OK" if Path(str(self.config["vineflower"])).is_file() else "Missing") +
                         "\nCloudflared: " + ("OK" if shutil.which("cloudflared") else "Missing") +
