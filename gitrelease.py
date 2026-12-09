@@ -5,6 +5,9 @@ import asyncio
 import base64
 import datetime
 import html
+import hashlib
+import secrets
+import time
 import json
 import re
 import shlex
@@ -16,7 +19,7 @@ from urllib.parse import quote, urlsplit
 import aiohttp
 from .. import loader, utils
 
-__version__ = (1, 0, 0)
+__version__ = (2, 0, 0)
 
 
 @loader.tds
@@ -29,7 +32,7 @@ class GitReleaseMod(loader.Module):
 
     def __init__(self):
         self.config = loader.ModuleConfig(
-            loader.ConfigValue("token", "", "Fine-grained GitHub PAT: Contents Read and write.",
+            loader.ConfigValue("token", "", "GitHub PAT: Contents и Administration Read and write. Для управления всеми личными репозиториями выбери All repositories.",
                                validator=loader.validators.Hidden()),
             loader.ConfigValue("repo", "", "Целевой репозиторий owner/name."),
             loader.ConfigValue("branch", "", "Ветка (пусто — основная ветка)."),
@@ -37,6 +40,7 @@ class GitReleaseMod(loader.Module):
                                validator=loader.validators.Boolean()),
         )
         self._lock = asyncio.Lock()
+        self._pending_repo_change = None
 
     async def client_ready(self):
         self._owner = (await self._client.get_me()).id
@@ -59,15 +63,17 @@ class GitReleaseMod(loader.Module):
     async def _request(self, http, method, url, expected=(200,), **kwargs):
         async with http.request(method, url, allow_redirects=False, **kwargs) as r:
             if r.status not in expected:
-                hints = {401: "проверь токен", 403: "нет прав Contents: write или лимит API",
+                hints = {401: "проверь токен", 403: "недостаточно прав токена или лимит API",
                          404: "репозиторий/ветка не найдены либо нет доступа",
                          409: "конфликт или пустой репозиторий",
                          422: "проверь тег, ветку и имя файла",
                          429: "лимит API"}
                 raise ValueError("GitHub HTTP {}: {}".format(r.status, hints.get(r.status, "операция не выполнена")))
-            raw = await r.content.read(2 * 1024 * 1024 + 1)
-            if len(raw) > 2 * 1024 * 1024:
-                raise ValueError("Слишком большой ответ GitHub")
+            raw = bytearray()
+            async for chunk in r.content.iter_chunked(65536):
+                raw.extend(chunk)
+                if len(raw) > 2 * 1024 * 1024:
+                    raise ValueError("Слишком большой ответ GitHub")
             return json.loads(raw) if raw else {}
 
     async def _download(self, message, limit, folder):
@@ -162,6 +168,153 @@ class GitReleaseMod(loader.Module):
             raise ValueError("GitHub не вернул SHA коммита; проверь репозиторий")
         return "✅ Файл добавлен", "https://github.com/" + repo + "/blob/" + sha + "/" + encoded, sha[:8]
 
+    async def _private_result(self, message, body):
+        if message.chat_id == self._owner:
+            await utils.answer(message, html.escape(body))
+        else:
+            await self._client.send_message("me", body, parse_mode=None)
+            await utils.answer(message, "✅ GitRelease: результат в Избранном.")
+
+    def _own_repo_name(self, login, value):
+        name = self._repo(value if "/" in value else login + "/" + value)
+        if name.split("/")[0].casefold() != login.casefold():
+            raise ValueError("Управление доступно только для собственных репозиториев.")
+        return name
+
+    async def _owned_info(self, http, login, value):
+        name = self._own_repo_name(login, value)
+        info = await self._request(http, "GET", self.API + "/repos/" + name)
+        if info.get("owner", {}).get("login", "").casefold() != login.casefold():
+            raise ValueError("Репозиторий не принадлежит текущему владельцу токена.")
+        return info
+
+    def _token_hash(self):
+        return hashlib.sha256(str(self.config["token"]).strip().encode()).hexdigest()
+
+    async def _manage(self, message, action, args):
+        if self._lock.locked():
+            raise ValueError("Другая операция уже выполняется")
+        async with self._lock:
+            async with aiohttp.ClientSession(headers=self._headers(),
+                    timeout=aiohttp.ClientTimeout(total=90, connect=15)) as http:
+                user = await self._request(http, "GET", self.API + "/user")
+                login = user["login"]
+                if action == "repos":
+                    if len(args) > 1 or (args and not args[0].isdigit()):
+                        raise ValueError("Синтаксис: .git repos [страница]")
+                    page = int(args[0]) if args else 1
+                    if not 1 <= page <= 10000:
+                        raise ValueError("Некорректная страница")
+                    rows = await self._request(http, "GET", self.API + "/user/repos",
+                        params={"affiliation": "owner", "visibility": "all",
+                                "sort": "updated", "per_page": 15, "page": page})
+                    lines = ["GitRelease · " + login + " · страница " + str(page)]
+                    for item in rows:
+                        if item.get("owner", {}).get("login", "").casefold() != login.casefold():
+                            continue
+                        lines.append(("🔒 " if item.get("private") else "🌐 ") + item["full_name"]
+                                     + (" [архив]" if item.get("archived") else ""))
+                    if len(rows) == 15:
+                        lines.append(".git repos " + str(page + 1))
+                    if len(lines) == 1:
+                        lines.append("На этой странице нет репозиториев.")
+                    await self._private_result(message, "\n".join(lines))
+                    return
+                if action == "create":
+                    if len(args) not in (1, 2) or (len(args) == 2 and args[1] not in ("private", "public")):
+                        raise ValueError("Синтаксис: .git create NAME [private/public]")
+                    if not re.fullmatch(r"[A-Za-z0-9_.-]{1,100}", args[0]) or args[0] in (".", ".."):
+                        raise ValueError("Некорректное имя репозитория")
+                    obj = await self._request(http, "POST", self.API + "/user/repos", (201,),
+                        json={"name": args[0], "private": len(args) == 1 or args[1] == "private",
+                              "auto_init": True})
+                    await self._private_result(message, "✅ Создан: " + obj["full_name"] + "\n" + obj["html_url"])
+                    return
+                if action == "cancel":
+                    if args:
+                        raise ValueError("Синтаксис: .git cancel")
+                    self._pending_repo_change = None
+                    await utils.answer(message, "✅ Подтверждение отменено.")
+                    return
+                if action == "confirm":
+                    if len(args) != 1:
+                        raise ValueError("Синтаксис: .git confirm КОД")
+                    p = self._pending_repo_change
+                    if message.chat_id != self._owner:
+                        raise ValueError("Подтверждай в Избранном.")
+                    if not p or time.monotonic() > p["expires"] or p["token"] != self._token_hash():
+                        self._pending_repo_change = None
+                        raise ValueError("Нет действующего подтверждения.")
+                    if not secrets.compare_digest(args[0], p["code"]):
+                        raise ValueError("Неверный код подтверждения.")
+                    self._pending_repo_change = None
+                    info = await self._owned_info(http, login, p["repo"])
+                    if info["id"] != p["id"] or not info.get("permissions", {}).get("admin"):
+                        raise ValueError("Репозиторий изменился или нет прав администратора.")
+                    url = self.API + "/repos/" + info["full_name"]
+                    if p["action"] == "delete":
+                        await self._request(http, "DELETE", url, (204,))
+                        result = "✅ Репозиторий удалён: " + info["full_name"]
+                        if str(self.config["repo"]).casefold() == info["full_name"].casefold():
+                            self.config["repo"] = ""
+                    else:
+                        obj = await self._request(http, "PATCH", url, json={"private": False})
+                        result = "✅ Репозиторий открыт: " + obj["full_name"]
+                    await self._private_result(message, result)
+                    return
+                expected = 2 if action in ("rename", "desc") else 1
+                if len(args) != expected:
+                    raise ValueError("Смотри .git help: укажи репозиторий и параметр.")
+                info = await self._owned_info(http, login, args[0])
+                repo = info["full_name"]
+                url = self.API + "/repos/" + repo
+                if action == "info":
+                    await self._private_result(message, "\n".join([
+                        repo, "🔒 Private" if info.get("private") else "🌐 Public",
+                        "Ветка: " + str(info.get("default_branch")),
+                        "Архив: " + str(bool(info.get("archived"))),
+                        "⭐ " + str(info.get("stargazers_count", 0)),
+                        str(info.get("description") or ""), info["html_url"]]))
+                    return
+                if action == "use":
+                    self.config["repo"] = repo
+                    self.config["branch"] = ""
+                    await self._private_result(message, "✅ Выбран репозиторий " + repo)
+                    return
+                if not info.get("permissions", {}).get("admin"):
+                    raise ValueError("Для изменения нужны права администратора.")
+                if action in ("delete", "public"):
+                    code = secrets.token_hex(4)
+                    self._pending_repo_change = {
+                        "repo": repo, "id": info["id"], "action": action, "code": code,
+                        "token": self._token_hash(), "expires": time.monotonic() + 120,
+                    }
+                    warning = ("Будет удалён весь репозиторий, включая историю и релизы."
+                               if action == "delete" else
+                               "Содержимое и история репозитория станут общедоступными.")
+                    await self._private_result(message, "⚠️ " + repo + "\n" + warning +
+                        "\nПодтверждение в течение 120 секунд:\n.git confirm " + code +
+                        "\nОтмена: .git cancel")
+                    return
+                if action == "rename":
+                    if not re.fullmatch(r"[A-Za-z0-9_.-]{1,100}", args[1]) or args[1] in (".", ".."):
+                        raise ValueError("Некорректное новое имя")
+                    payload = {"name": args[1]}
+                elif action == "desc":
+                    if len(args[1]) > 350:
+                        raise ValueError("Описание не более 350 символов")
+                    payload = {"description": args[1]}
+                elif action == "private":
+                    payload = {"private": True}
+                elif action in ("archive", "unarchive"):
+                    payload = {"archived": action == "archive"}
+                else:
+                    raise ValueError("Неизвестное действие")
+                obj = await self._request(http, "PATCH", url, json=payload)
+                if action == "rename" and str(self.config["repo"]).casefold() == repo.casefold():
+                    self.config["repo"] = obj["full_name"]
+                await self._private_result(message, "✅ Настройки обновлены: " + obj["full_name"] + "\n" + obj["html_url"])
+
     @loader.owner
     async def gitcmd(self, message):
         """release [tag] [--publish] [--repo owner/name] [--notes "text"] | file [path] | status."""
@@ -170,9 +323,20 @@ class GitReleaseMod(loader.Module):
         try:
             args = shlex.split(utils.get_args_raw(message) or "help")
             action = args.pop(0).lower() if args else "help"
+            if action in ("repos", "create", "info", "use", "rename", "desc", "private", "public", "archive", "unarchive", "delete", "confirm", "cancel"):
+                await self._manage(message, action, args)
+                return
             if action == "help":
                 await utils.answer(message,
-                    "📦 <b>GitRelease</b>\n\n"
+                    "📦 <b>GitRelease v2.0</b>\n\n"
+                    "<code>.git repos [page]</code> — список своих репозиториев\n"
+                    "<code>.git create NAME [private/public]</code> — создать\n"
+                    "<code>.git info NAME</code> · <code>.git use NAME</code>\n"
+                    "<code>.git rename NAME NEW</code> · <code>.git desc NAME \"text\"</code>\n"
+                    "<code>.git private NAME</code> · <code>.git public NAME</code>\n"
+                    "<code>.git archive NAME</code> · <code>.git unarchive NAME</code>\n"
+                    "<code>.git delete NAME</code> — запрос удаления\n"
+                    "<code>.git confirm CODE</code> · <code>.git cancel</code>\n\n"
                     "<code>.git release</code> — черновик релиза с файлом\n"
                     "<code>.git release v1.0.0 --publish</code> — опубликованный релиз\n"
                     "<code>.git release v1.0.0 --notes \"Update\"</code> — описание\n"
