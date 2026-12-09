@@ -19,7 +19,7 @@ from urllib.parse import quote, urlsplit
 import aiohttp
 from .. import loader, utils
 
-__version__ = (2, 1, 0)
+__version__ = (3, 0, 0)
 
 
 @loader.tds
@@ -169,7 +169,205 @@ class GitReleaseMod(loader.Module):
         return "✅ Файл добавлен", "https://github.com/" + repo + "/blob/" + sha + "/" + encoded, sha[:8]
 
     async def _chat_result(self, message, body):
-        await utils.answer(message, html.escape(body))
+        body = str(body)
+        if len(body) <= 3500:
+            await utils.answer(message, html.escape(body))
+        else:
+            import io
+            report = io.BytesIO(body.encode("utf-8"))
+            report.name = "gitrelease.txt"
+            await self._client.send_file(message.chat_id, report, reply_to=message.id)
+            await utils.answer(message, "✅ Результат приложен файлом.")
+
+    def _number(self, value):
+        if not re.fullmatch(r"[1-9][0-9]{0,17}", value):
+            raise ValueError("Укажи числовой ID")
+        return int(value)
+
+    def _ref(self, value):
+        if (not re.fullmatch(r"[A-Za-z0-9_./-]{1,120}", value)
+                or ".." in value or "//" in value or value.startswith(("/", "-", "."))
+                or value.endswith(("/", ".", ".lock"))
+                or any(p.startswith(".") or p.endswith(".lock") for p in value.split("/"))):
+            raise ValueError("Некорректное имя ветки")
+        return quote(value, safe="")
+
+    async def _extra(self, message, action, args):
+        if self._lock.locked():
+            raise ValueError("Другая операция выполняется")
+        repo_arg = str(self.config["repo"])
+        if "--repo" in args:
+            i = args.index("--repo")
+            if i + 1 >= len(args):
+                raise ValueError("После --repo укажи owner/name")
+            repo_arg = args[i+1]
+            args = args[:i] + args[i+2:]
+        async with self._lock:
+            async with aiohttp.ClientSession(headers=self._headers(),
+                    timeout=aiohttp.ClientTimeout(total=900, connect=20, sock_read=180)) as http:
+                user = await self._request(http, "GET", self.API + "/user")
+                info = await self._owned_info(http, user["login"], repo_arg)
+                repo = info["full_name"]
+                base = self.API + "/repos/" + repo
+                branch = str(self.config["branch"]).strip() if repo.casefold() == str(self.config["repo"]).casefold() else ""
+                branch = branch or info["default_branch"]
+                async def get(path, **params):
+                    return await self._request(http, "GET", base + path, params=params)
+                async def post(path, payload, expected=(201,)):
+                    return await self._request(http, "POST", base + path, expected, json=payload)
+                async def patch(path, payload):
+                    return await self._request(http, "PATCH", base + path, json=payload)
+                def page_arg(values):
+                    if len(values) > 1:
+                        raise ValueError("Укажи только номер страницы")
+                    page = self._number(values[0]) if values else 1
+                    if page > 10000:
+                        raise ValueError("Слишком большая страница")
+                    return page
+                def count(low, high, syntax):
+                    if not low <= len(args) <= high:
+                        raise ValueError("Синтаксис: .git " + syntax)
+                def summary(title, rows, page=None):
+                    lines = [repo + " · " + title]
+                    lines.extend(rows or ["Пусто"])
+                    if page is not None:
+                        lines.append("Страница " + str(page))
+                    return "\n".join(lines)
+                if action == "branches":
+                    page = page_arg(args)
+                    rows = await get("/branches", per_page=20, page=page)
+                    out = summary("Ветки", [
+                        ("★ " if x["name"] == info["default_branch"] else "• ") + x["name"]
+                        + (" [protected]" if x.get("protected") else "") for x in rows], page)
+                elif action == "branch":
+                    count(1, 3, "branch new NAME [BASE] | use NAME | default NAME")
+                    sub = args[0]
+                    if sub == "new" and len(args) in (2, 3):
+                        self._ref(args[1])
+                        source = args[2] if len(args) == 3 else branch
+                        ref = await get("/git/ref/heads/" + self._ref(source))
+                        await post("/git/refs", {"ref": "refs/heads/" + args[1], "sha": ref["object"]["sha"]})
+                        out = "✅ Создана ветка " + args[1] + " из " + source
+                    elif sub in ("use", "default") and len(args) == 2:
+                        await get("/branches/" + self._ref(args[1]))
+                        if sub == "use":
+                            self.config["repo"] = repo
+                            self.config["branch"] = args[1]
+                        else:
+                            await patch("", {"default_branch": args[1]})
+                        out = "✅ " + ("Активная" if sub == "use" else "Основная") + " ветка: " + args[1]
+                    else:
+                        raise ValueError("Синтаксис: .git branch new NAME [BASE] | use NAME | default NAME")
+                elif action == "files":
+                    count(0, 2, "files [PATH] [PAGE]")
+                    path = args[0] if args else "/"
+                    page = page_arg(args[1:])
+                    data = await get("/contents/" + ("" if path == "/" else self._path(path)), ref=branch)
+                    if not isinstance(data, list):
+                        out = summary("Файл", [data["path"], "Размер: " + str(data.get("size", 0)), data.get("html_url", "")])
+                    else:
+                        data.sort(key=lambda x: (x.get("type") != "dir", x["name"].lower()))
+                        out = summary(branch + ":" + path, [
+                            ("📁 " if x["type"] == "dir" else "📄 ") + x["name"] for x in data[(page-1)*30:page*30]], page)
+                elif action == "commits":
+                    page = page_arg(args)
+                    rows = await get("/commits", sha=branch, per_page=10, page=page)
+                    out = summary("Коммиты · " + branch, [x["sha"][:8] + " · " + (x["commit"]["message"].splitlines() or [""])[0][:150] for x in rows], page)
+                elif action == "replace":
+                    count(1, 1, "replace PATH (ответ на файл)")
+                    dest = self._path(args[0])
+                    original = await self._request(http, "GET", base + "/contents/" + dest, params={"ref": branch}, headers={"Accept": "application/vnd.github.object+json"})
+                    if not isinstance(original, dict) or original.get("type") != "file":
+                        raise ValueError("Можно заменить только существующий файл")
+                    with tempfile.TemporaryDirectory(prefix="gitrelease-") as folder:
+                        _, path = await self._download(message, self.MAX_FILE, folder)
+                        obj = await self._request(http, "PUT", base + "/contents/" + dest,
+                            json={"message": "Update " + args[0] + " via GitRelease",
+                                  "content": base64.b64encode(path.read_bytes()).decode("ascii"),
+                                  "sha": original["sha"], "branch": branch})
+                    out = "✅ Файл обновлён: " + args[0] + "\n" + obj["commit"]["html_url"]
+                elif action == "releases":
+                    page = page_arg(args)
+                    rows = await get("/releases", per_page=10, page=page)
+                    out = summary("Релизы", [str(x["id"]) + " · " + x["tag_name"] + (" [draft]" if x["draft"] else "") + " · файлов " + str(len(x.get("assets", []))) for x in rows], page)
+                elif action == "assets":
+                    count(1, 2, "assets RELEASE_ID [PAGE]")
+                    rid = self._number(args[0])
+                    page = page_arg(args[1:])
+                    rows = await get("/releases/" + str(rid) + "/assets", per_page=20, page=page)
+                    out = summary("Файлы релиза " + str(rid), [str(x["id"]) + " · " + x["name"] + " · " + str(x["size"]) + " B" for x in rows], page)
+                elif action == "releaseedit":
+                    count(2, 3, 'releaseedit ID "NAME" ["NOTES"]')
+                    payload = {"name": args[1][:200]}
+                    if len(args) == 3:
+                        payload["body"] = args[2][:4000]
+                    obj = await patch("/releases/" + str(self._number(args[0])), payload)
+                    out = "✅ Релиз обновлён: " + obj["tag_name"] + "\n" + obj["html_url"]
+                elif action == "releasepublish":
+                    count(1, 1, "releasepublish RELEASE_ID")
+                    obj = await patch("/releases/" + str(self._number(args[0])), {"draft": False})
+                    out = "✅ Релиз опубликован: " + obj["tag_name"] + "\n" + obj["html_url"]
+                elif action == "assetadd":
+                    count(1, 1, "assetadd RELEASE_ID (ответ на файл)")
+                    rid = self._number(args[0])
+                    release = await get("/releases/" + str(rid))
+                    url = release["upload_url"].split("{", 1)[0]
+                    parsed = urlsplit(url)
+                    if parsed.scheme != "https" or parsed.netloc != "uploads.github.com" or parsed.path != "/repos/" + repo + "/releases/" + str(rid) + "/assets" or parsed.query or parsed.fragment:
+                        raise ValueError("Некорректный upload URL")
+                    with tempfile.TemporaryDirectory(prefix="gitrelease-") as folder:
+                        name, path = await self._download(message, self.MAX_ASSET, folder)
+                        with path.open("rb") as stream:
+                            asset = await self._request(http, "POST", url, (201,), params={"name": name},
+                                headers={**self._headers(), "Content-Type": "application/octet-stream",
+                                         "Content-Length": str(path.stat().st_size)}, data=stream)
+                        if asset.get("state") != "uploaded" or asset.get("size") != path.stat().st_size:
+                            raise ValueError("GitHub не подтвердил загрузку")
+                    out = "✅ Файл добавлен: " + name + "\n" + release["html_url"]
+                elif action == "issues":
+                    page = page_arg(args)
+                    rows = await get("/issues", state="open", per_page=20, page=page)
+                    out = summary("Issues", ["#" + str(x["number"]) + " · " + x["title"][:160] for x in rows if "pull_request" not in x], page)
+                elif action == "issue":
+                    count(2, 3, 'issue new "TITLE" ["BODY"] | close N | reopen N')
+                    sub = args[0]
+                    if sub == "new":
+                        obj = await post("/issues", {"title": args[1][:200], "body": args[2][:4000] if len(args) == 3 else ""})
+                    elif sub in ("close", "reopen") and len(args) == 2:
+                        url = "/issues/" + str(self._number(args[1]))
+                        old = await get(url)
+                        if "pull_request" in old:
+                            raise ValueError("Это pull request, а не issue")
+                        obj = await patch(url, {"state": "closed" if sub == "close" else "open"})
+                    else:
+                        raise ValueError("Синтаксис: .git issue new TITLE [BODY] | close N | reopen N")
+                    out = "✅ Issue #" + str(obj["number"]) + " · " + obj["state"] + "\n" + obj["html_url"]
+                elif action == "prs":
+                    page = page_arg(args)
+                    rows = await get("/pulls", state="open", per_page=15, page=page)
+                    out = summary("Pull requests", ["#" + str(x["number"]) + " · " + x["title"][:160] + " · " + x["head"]["ref"] + " → " + x["base"]["ref"] for x in rows], page)
+                elif action == "pr":
+                    count(3, 4, 'pr HEAD BASE "TITLE" ["BODY"]')
+                    self._ref(args[0])
+                    self._ref(args[1])
+                    obj = await post("/pulls", {"head": args[0], "base": args[1], "title": args[2][:200], "body": args[3][:4000] if len(args) == 4 else ""})
+                    out = "✅ PR #" + str(obj["number"]) + "\n" + obj["html_url"]
+                elif action == "workflows":
+                    page = page_arg(args)
+                    data = await get("/actions/workflows", per_page=20, page=page)
+                    out = summary("Workflows", [str(x["id"]) + " · " + x["name"] + " · " + x["state"] for x in data["workflows"]], page)
+                elif action == "runs":
+                    page = page_arg(args)
+                    data = await get("/actions/runs", per_page=10, page=page)
+                    out = summary("Actions", [str(x["id"]) + " · " + x["name"] + " · " + str(x.get("conclusion") or x["status"]) + "\n" + x["html_url"] for x in data["workflow_runs"]], page)
+                elif action in ("rerun", "stoprun"):
+                    count(1, 1, action + " RUN_ID")
+                    rid = self._number(args[0])
+                    await post("/actions/runs/" + str(rid) + ("/rerun" if action == "rerun" else "/cancel"), {}, (201,) if action == "rerun" else (202,))
+                    out = "✅ Запрос принят GitHub: " + action + " " + str(rid)
+                else:
+                    raise ValueError("Неизвестная команда")
+                await self._chat_result(message, out)
 
     def _own_repo_name(self, login, value):
         name = self._repo(value if "/" in value else login + "/" + value)
@@ -323,9 +521,12 @@ class GitReleaseMod(loader.Module):
             if action in ("repos", "create", "info", "use", "rename", "desc", "private", "public", "archive", "unarchive", "delete", "confirm", "cancel"):
                 await self._manage(message, action, args)
                 return
+            if action in ("branches", "branch", "files", "commits", "replace", "releases", "assets", "releaseedit", "releasepublish", "assetadd", "issues", "issue", "prs", "pr", "workflows", "runs", "rerun", "stoprun"):
+                await self._extra(message, action, args)
+                return
             if action == "help":
                 await utils.answer(message,
-                    "📦 <b>GitRelease v2.1</b>\n\n"
+                    "📦 <b>GitRelease v3.0</b>\n\n"
                     "<code>.git repos [page]</code> — список своих репозиториев\n"
                     "<code>.git create NAME [private/public]</code> — создать\n"
                     "<code>.git info NAME</code> · <code>.git use NAME</code>\n"
@@ -339,10 +540,26 @@ class GitReleaseMod(loader.Module):
                     "<code>.git release v1.0.0 --notes \"Update\"</code> — описание\n"
                     "<code>.git file src/main.py</code> — коммит файла\n"
                     "<code>--repo owner/name</code> — другой репозиторий\n"
+                    "\n<b>Ветки / файлы</b>\n"
+                    "<code>.git branches</code> · <code>.git branch new NAME [BASE]</code>\n"
+                    "<code>.git branch use NAME</code> · <code>.git branch default NAME</code>\n"
+                    "<code>.git files [PATH] [PAGE]</code> · <code>.git commits</code>\n"
+                    "<code>.git replace PATH</code> — ответ на файл, обновление коммитом\n"
+                    "\n<b>Релизы</b>\n"
+                    "<code>.git releases</code> · <code>.git assets ID</code>\n"
+                    "<code>.git assetadd ID</code> — ответ на файл\n"
+                    "<code>.git releaseedit ID \"NAME\" [\"NOTES\"]</code>\n"
+                    "<code>.git releasepublish ID</code>\n"
+                    "\n<b>Issues / PR / Actions</b>\n"
+                    "<code>.git issues</code> · <code>.git issue new \"TITLE\" [\"BODY\"]</code>\n"
+                    "<code>.git issue close N</code> · <code>.git issue reopen N</code>\n"
+                    "<code>.git prs</code> · <code>.git pr HEAD BASE \"TITLE\"</code>\n"
+                    "<code>.git workflows</code> · <code>.git runs</code>\n"
+                    "<code>.git rerun ID</code> · <code>.git stoprun ID</code>\n"
                     "<code>.git status</code> — проверка доступа\n"
                     "<code>.config GitRelease</code> — настройки\n\n"
                     "Ответь на файл. Загружай только то, что разрешено публиковать. "
-                    "Лимит: релиз 100 МиБ, коммит 10 МиБ. Существующие файлы не перезаписываются. Результаты видны в текущем чате, включая названия приватных репозиториев.")
+                    "Лимит: релиз 100 МиБ, коммит 10 МиБ. Обычная .git file не перезаписывает файлы; для обновления используй .git replace. Результаты видны в текущем чате, включая названия приватных репозиториев.")
                 return
             if action not in ("release", "file", "status"):
                 raise ValueError("Неизвестная команда. .git help")
