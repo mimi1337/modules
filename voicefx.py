@@ -19,7 +19,7 @@ from .. import loader, utils
 class VoiceFXMod(loader.Module):
     """Мужской и женский голос через ElevenLabs или Chatterbox."""
     strings = {"name": "VoiceFX"}
-    VERSION = "1.1.0"
+    VERSION = "1.2.0"
     MAX_INPUT = 8 * 1024 * 1024
     MAX_OUTPUT = 16 * 1024 * 1024
     VOICES = {
@@ -34,6 +34,9 @@ class VoiceFXMod(loader.Module):
         self.config = loader.ModuleConfig(
             loader.ConfigValue("provider", "eleven", "Провайдер: eleven или fal. fal тарифицируется отдельно.",
                                validator=loader.validators.Choice(["eleven", "fal"])),
+            loader.ConfigValue("tts_engine", "piper", "Озвучка: piper — локально без квот; api — выбранный облачный провайдер.",
+                               validator=loader.validators.Choice(["piper", "api"])),
+            loader.ConfigValue("piper_root", "/data/runtime/voicefx-piper", "Папка локального Piper с venv и models."),
             loader.ConfigValue("tts_gender", "female", "Голос для озвучки текста по умолчанию.",
                                validator=loader.validators.Choice(["male", "female"])),
             loader.ConfigValue("tts_destination", "chat", "Куда отправлять озвучку: chat — текущий чат, saved — Избранное.",
@@ -159,25 +162,57 @@ class VoiceFXMod(loader.Module):
             obj = json.loads(await self._read(response, 1024 * 1024))
         return await self._fal_audio(http, obj)
 
+    async def _piper(self, text, gender, folder):
+        root = Path(str(self.config["piper_root"])).expanduser()
+        python = root / "venv" / "bin" / "python"
+        voice = "ru_RU-dmitri-medium" if gender == "male" else "ru_RU-irina-medium"
+        model = root / "models" / (voice + ".onnx")
+        if not python.is_file() or not model.is_file() or not Path(str(model) + ".json").is_file():
+            raise ValueError("Piper не установлен полностью. См. VOICEFX.md в репозитории modules")
+        source = folder / "text.txt"
+        source.write_text(text, encoding="utf-8")
+        output = folder / "output"
+        proc = await asyncio.create_subprocess_exec(
+            str(python), "-m", "piper", "-m", str(model), "-f", str(output),
+            "--input-file", str(source),
+            stdin=asyncio.subprocess.DEVNULL, stdout=asyncio.subprocess.DEVNULL,
+            stderr=asyncio.subprocess.PIPE)
+        try:
+            _, err = await asyncio.wait_for(proc.communicate(), 180)
+        except (asyncio.TimeoutError, asyncio.CancelledError):
+            if proc.returncode is None:
+                proc.kill()
+                await proc.wait()
+            raise
+        if proc.returncode or not output.is_file():
+            raise ValueError("Piper: " + err.decode("utf-8", "replace")[-350:])
+        if output.stat().st_size > self.MAX_OUTPUT:
+            raise ValueError("Слишком длинная озвучка")
+        return voice
+
     async def _speak(self, message, text, gender):
         text = text.strip()
-        if not text or len(text) > 1000:
-            raise ValueError("Введи текст от 1 до 1000 символов")
+        if not text or len(text) > 4000:
+            raise ValueError("Введи текст от 1 до 4000 символов")
         if not shutil.which("ffmpeg"):
             raise ValueError("FFmpeg не найден в окружении Hikka")
         provider = str(self.config["provider"])
-        voice = self._choose(provider, gender)
+        engine = str(self.config["tts_engine"])
+        voice = None if engine == "piper" else self._choose(provider, gender)
         destination = "me" if self.config["tts_destination"] == "saved" else message.chat_id
         async with self._lock:
-            timeout = aiohttp.ClientTimeout(total=180, connect=15)
-            async with aiohttp.ClientSession(timeout=timeout) as http:
-                if provider == "eleven":
-                    result = await self._tts_eleven(http, text, voice)
-                else:
-                    result = await self._tts_fal(http, text, voice)
             with tempfile.TemporaryDirectory(prefix="voicefx-tts-") as folder:
                 p = Path(folder)
-                (p / "output").write_bytes(result)
+                if engine == "piper":
+                    voice = await self._piper(text, gender, p)
+                else:
+                    timeout = aiohttp.ClientTimeout(total=180, connect=15)
+                    async with aiohttp.ClientSession(timeout=timeout) as http:
+                        if provider == "eleven":
+                            result = await self._tts_eleven(http, text, voice)
+                        else:
+                            result = await self._tts_fal(http, text, voice)
+                    (p / "output").write_bytes(result)
                 await self._ffmpeg([
                     "-i", str(p / "output"), "-vn", "-ac", "1", "-ar", "48000",
                     "-c:a", "libopus", "-b:a", "48k", str(p / "voice.ogg")])
@@ -187,7 +222,7 @@ class VoiceFXMod(loader.Module):
                     destination, audio, voice_note=True,
                     caption="VoiceFX · AI", parse_mode=None)
             self.set("last_v1", {"provider": provider, "voice": voice,
-                                 "id": sent.id, "rated": False})
+                                 "id": sent.id, "rated": False} if engine == "api" else {})
         await utils.answer(message, "✅ Озвучено" + (" · в Избранном" if destination == "me" else ""))
 
     async def _ffmpeg(self, args):
@@ -295,6 +330,10 @@ class VoiceFXMod(loader.Module):
                     last["rated"] = True
                     self.set("last_v1", last)
                 out = "✅ Оценка сохранена. Следующие голоса будут подбираться с её учётом."
+            elif action == "status" and not rest:
+                root = Path(str(self.config["piper_root"])).expanduser()
+                checks = [("Piper Python", root / "venv/bin/python")] + [(v, root / "models" / (v + ext)) for v in ("ru_RU-dmitri-medium", "ru_RU-irina-medium") for ext in (".onnx", ".onnx.json")]
+                out = "🎙 <b>VoiceFX · Диагностика</b>\n" + "\n".join(("✅ " if path.is_file() else "❌ ") + label for label, path in checks) + "\n" + ("✅ FFmpeg" if shutil.which("ffmpeg") else "❌ FFmpeg") + "\nДвижок TTS: " + html.escape(str(self.config["tts_engine"]))
             elif action == "stats":
                 ratings = self.get("ratings_v1", {}) or {}
                 out = "🎙 <b>VoiceFX</b>\nПровайдер: {}\nАдаптация: {}\nОценок: {}".format(
@@ -306,8 +345,9 @@ class VoiceFXMod(loader.Module):
                     self.set("last_v1", {})
                 out = "✅ Оценки сброшены"
             elif action == "help" and not rest:
-                out = ("🎙 <b>VoiceFX v1.1</b>\n\n"
-                       "<b>Озвучка текста</b>\n"
+                out = ("🎙 <b>VoiceFX v1.2</b>\n\n"
+                       "<b>Озвучка текста (Piper, без ключей)</b>\n"
+                       "<code>.fx status</code> — проверка установки\n"
                        "<code>.fx Привет, как дела?</code>\n"
                        "<code>.fx male Привет!</code>\n"
                        "<code>.fx female Привет!</code>\n"
