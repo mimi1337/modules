@@ -18,7 +18,7 @@ from urllib.parse import urlsplit, unquote
 from aiohttp import web, ClientSession, ClientTimeout
 from .. import loader, utils
 
-__version__ = (2, 1, 0)
+__version__ = (2, 1, 1)
 
 PAGE = r"""<!doctype html><html lang="ru"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>MiMi JDec</title><style>
 *{box-sizing:border-box}body{margin:0;background:#101318;color:#d3dae5;font:14px system-ui;height:100vh;display:flex;flex-direction:column}header{display:flex;align-items:center;gap:12px;padding:12px 18px;border-bottom:1px solid #2c3340;background:#171b22;flex-wrap:wrap}b{font-size:17px;color:#fff}.tag{color:#8cb9ff;font-size:12px}#status{color:#94a3b8;margin-left:auto}button,input{background:#202631;color:inherit;border:1px solid #343d4c;border-radius:6px;padding:8px;font:inherit}button{cursor:pointer}button:hover{background:#334155}main{display:flex;flex:1;min-height:0}aside{width:310px;min-width:180px;max-width:44vw;resize:horizontal;overflow:auto;border-right:1px solid #303744;padding:10px}aside input{width:100%;margin:5px 0}details{padding-left:12px}summary{cursor:pointer;color:#9bb1cd;padding:4px} .file{display:block;border:0;background:none;width:100%;text-align:left;font:13px monospace;overflow-wrap:anywhere;padding:5px}.file.active{background:#243a59;color:#a9d0ff}section{flex:1;min-width:0;display:flex;flex-direction:column}#tabs{display:flex;overflow:auto;background:#171b22;min-height:38px}#tabs button{border-radius:0;white-space:nowrap}#tabs .active{border-bottom:2px solid #60a5fa}#crumb{padding:9px;color:#9ca9bc;border-bottom:1px solid #303744;overflow-wrap:anywhere}#viewer{flex:1;overflow:auto;padding:12px 0;font:13px/1.65 ui-monospace,Consolas,monospace;white-space:pre;tab-size:4}.line{display:flex;min-width:max-content}.ln{display:inline-block;min-width:62px;color:#64748b;text-align:right;padding-right:18px;user-select:none}.kw{color:#c792ea}.str{color:#b5d99c}.num{color:#f0b479}.comment{color:#81909f}#hits{max-height:220px;overflow:auto}#hits button{display:block;width:100%;text-align:left;font-size:12px;overflow-wrap:anywhere}footer{padding:6px 12px;color:#94a3b8;border-top:1px solid #303744;font-size:12px}@media(max-width:600px){aside{width:38vw;min-width:120px}header{padding:8px}.ln{min-width:36px;padding-right:6px}}
@@ -76,11 +76,11 @@ class MiMiJDecMod(loader.Module):
         self._worker = None
         self._generation = 0
         self._health_id = ""
+        self._last_probe = "Not checked"
 
     async def client_ready(self):
         self._owner = (await self._client.get_me()).id
 
-    @web.middleware
     async def _auth(self, request, handler):
         try:
             if request.path in ("/", "/healthz") and request.method == "GET":
@@ -121,10 +121,15 @@ class MiMiJDecMod(loader.Module):
             for i in range(attempts):
                 try:
                     async with client.get(url + "/healthz", allow_redirects=False) as response:
-                        if response.status == 200 and await response.text() == self._health_id:
+                        body = await response.content.read(256)
+                        if response.status == 200 and body.decode("utf-8", "replace") == self._health_id:
+                            self._last_probe = "HTTP 200 OK"
                             return True
-                except Exception:
-                    pass
+                        self._last_probe = "HTTP " + str(response.status)
+                        if response.status == 200:
+                            self._last_probe += " (unexpected response)"
+                except Exception as exc:
+                    self._last_probe = type(exc).__name__ + ": " + str(exc)[:200]
                 if i + 1 < attempts:
                     await asyncio.sleep(1)
         return False
@@ -164,10 +169,19 @@ class MiMiJDecMod(loader.Module):
                 raise ValueError("public_url must be an HTTPS origin")
         elif not shutil.which("cloudflared"):
             raise ValueError("cloudflared not installed; install official package inside Hikka")
-        app = web.Application(middlewares=[self._auth], client_max_size=self.MAX_INPUT)
+        # Keep aiohttp's middleware marker on a plain function, independent of
+        # Hikka's method wrappers. Health check does not depend on module handlers.
+        @web.middleware
+        async def middleware(request, handler):
+            if request.path == "/healthz" and request.method == "GET":
+                return web.Response(text=self._health_id, headers={"Cache-Control": "no-store"})
+            return await self._auth(request, handler)
+        async def health(request):
+            return web.Response(text=self._health_id, headers={"Cache-Control": "no-store"})
+        app = web.Application(middlewares=[middleware], client_max_size=self.MAX_INPUT)
         self._health_id = secrets.token_hex(16)
         app.router.add_get("/", self._page)
-        app.router.add_get("/healthz", self._health)
+        app.router.add_get("/healthz", health)
         app.router.add_post("/api/auth", self._login)
         app.router.add_post("/api/upload", self._upload)
         app.router.add_get("/api/{action}", self._api)
@@ -176,8 +190,8 @@ class MiMiJDecMod(loader.Module):
         self._runner = runner
         try:
             await web.TCPSite(runner, "127.0.0.1", self.config["port"]).start()
-            if not await self._probe("http://127.0.0.1:" + str(self.config["port"])):
-                raise ValueError("Local web server health check failed")
+            if not await self._probe("http://127.0.0.1:" + str(self.config["port"]), attempts=3):
+                raise ValueError("Local HTTP: " + self._last_probe)
             if not origin:
                 self._tunnel = await asyncio.create_subprocess_exec(
                     shutil.which("cloudflared"), "tunnel", "--no-autoupdate",
@@ -187,7 +201,7 @@ class MiMiJDecMod(loader.Module):
                 self._reader = asyncio.create_task(self._read_tunnel(self._tunnel, ready))
                 origin = await asyncio.wait_for(ready, 35)
             if not await self._probe(origin, attempts=8):
-                raise ValueError("Public HTTPS endpoint is not reachable. Check hosting/tunnel logs and network policy.")
+                raise ValueError("Public HTTPS: " + self._last_probe + ". Check hosting/tunnel logs and network policy.")
             self._origin_url = origin
         except BaseException:
             await self._stop()
@@ -407,6 +421,7 @@ class MiMiJDecMod(loader.Module):
                         "\nPublic HTTPS: " + ("OK" if public_ok else "Unavailable") +
                         "\nJava: " + ("OK" if shutil.which("java") else "Missing") +
                         "\nVineflower: " + ("OK" if Path(str(self.config["vineflower"])).is_file() else "Missing") +
+                        "\nLast probe: " + html.escape(self._last_probe) +
                         "\nCloudflared: " + ("OK" if shutil.which("cloudflared") else "Missing") +
                         "\nProject: " + ("Loaded" if self._job_data else "Empty"))
                 else:
