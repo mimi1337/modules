@@ -1,8 +1,9 @@
 # meta developer: @hardst1ly
-# requires: aiohttp PyYAML
+# requires: aiohttp
 import asyncio
 import base64
 import html
+import importlib
 import json
 import re
 import tempfile
@@ -10,7 +11,6 @@ from pathlib import Path
 from urllib.parse import quote, urlsplit
 
 import aiohttp
-import yaml
 from .. import loader, utils
 
 
@@ -18,7 +18,7 @@ from .. import loader, utils
 class CloudBuildMod(loader.Module):
     """Управление сборками своих проектов через GitHub Actions."""
     strings = {"name": "CloudBuild"}
-    VERSION = "1.1.0"
+    VERSION = "1.1.1"
     API = "https://api.github.com"
     INTERVAL = 5
     MAX_FILE = 100 * 1024 * 1024
@@ -74,6 +74,11 @@ class CloudBuildMod(loader.Module):
         return value
 
     async def _discover(self, repo, requested=None):
+        importlib.invalidate_caches()
+        try:
+            yaml = importlib.import_module("yaml")
+        except ImportError:
+            raise ValueError("PyYAML пока недоступен текущему Python. Проверь установку пакета в окружении Hikka; перезапуск не выполняется автоматически.")
         info = await self._api("GET", "/repos/" + repo)
         if not (info.get("permissions") or {}).get("push"):
             raise ValueError("Нужен доступ на запись к своему репозиторию")
@@ -412,7 +417,7 @@ class CloudBuildMod(loader.Module):
                             await self._client.send_file(message.chat_id, str(target), force_document=True, reply_to=self._topic(message))
                         out = "✅ Логи отправлены в текущий чат"
                 else:
-                    out = ("☁️ <b>CloudBuild v1.1</b>\n"
+                    out = ("☁️ <b>CloudBuild v1.1.1</b>\n"
                            "<code>.build OWNER/REPO</code> — автоматически найти и запустить сборку\n"
                            "<code>.build https://github.com/OWNER/REPO</code>\n"
                            "<code>.build OWNER/REPO ID</code> — если несколько workflows\n"
