@@ -1,6 +1,7 @@
 # meta developer: @hardst1ly
-# requires: aiohttp
+# requires: aiohttp PyYAML
 import asyncio
+import base64
 import html
 import json
 import re
@@ -9,6 +10,7 @@ from pathlib import Path
 from urllib.parse import quote, urlsplit
 
 import aiohttp
+import yaml
 from .. import loader, utils
 
 
@@ -16,19 +18,18 @@ from .. import loader, utils
 class CloudBuildMod(loader.Module):
     """Управление сборками своих проектов через GitHub Actions."""
     strings = {"name": "CloudBuild"}
-    VERSION = "1.0.0"
+    VERSION = "1.1.0"
     API = "https://api.github.com"
+    INTERVAL = 5
     MAX_FILE = 100 * 1024 * 1024
     MAX_TOTAL = 200 * 1024 * 1024
 
     def __init__(self):
         self.config = loader.ModuleConfig(
-            loader.ConfigValue("token", "", "Fine-grained GitHub PAT: Actions read/write для своих репозиториев.",
+            loader.ConfigValue("token", "", "Fine-grained GitHub PAT: Actions read/write, Contents read для своих репозиториев.",
                                validator=loader.validators.Hidden()),
             loader.ConfigValue("auto_download", True, "Отправлять артефакты в чат запуска после успеха.",
                                validator=loader.validators.Boolean()),
-            loader.ConfigValue("interval", 20, "Интервал проверки статуса (сек).",
-                               validator=loader.validators.Integer(minimum=15, maximum=120)),
         )
         self._tasks = {}
         self._lock = asyncio.Lock()
@@ -47,7 +48,7 @@ class CloudBuildMod(loader.Module):
         if not token:
             raise ValueError("Укажи token в .config CloudBuild")
         return {"Authorization": "Bearer " + token, "Accept": "application/vnd.github+json",
-                "X-GitHub-Api-Version": "2022-11-28"}
+                "X-GitHub-Api-Version": "2026-03-10"}
 
     async def _api(self, method, path, payload=None):
         async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=45)) as http:
@@ -71,6 +72,64 @@ class CloudBuildMod(loader.Module):
         if value.split("/")[1] in (".", ".."):
             raise ValueError("Некорректный репозиторий")
         return value
+
+    async def _discover(self, repo, requested=None):
+        info = await self._api("GET", "/repos/" + repo)
+        if not (info.get("permissions") or {}).get("push"):
+            raise ValueError("Нужен доступ на запись к своему репозиторию")
+        ref = str(info.get("default_branch") or "main")
+        base = "/repos/" + repo
+        listing = await self._api("GET", base + "/actions/workflows?per_page=100")
+        candidates = []
+        skipped = []
+        for w in listing.get("workflows", [])[:100]:
+            if w.get("state") != "active":
+                continue
+            wid = str(w["id"])
+            path = str(w.get("path", ""))
+            name = str(w.get("name") or path)
+            if not re.fullmatch(r"\.github/workflows/[A-Za-z0-9_.-]+\.ya?ml", path):
+                continue
+            if requested and requested not in (wid, path.rsplit("/", 1)[-1]):
+                continue
+            label = (name + " " + path).lower()
+            if not requested and re.search(r"deploy|publish|release|security|codeql|dependabot|cleanup|delete", label):
+                continue
+            try:
+                obj = await self._api("GET", base + "/contents/" + quote(path, safe="/") + "?ref=" + quote(ref, safe=""))
+                raw = base64.b64decode(obj.get("content", ""))
+                if len(raw) > 131072:
+                    continue
+                doc = yaml.safe_load(raw)
+                if not isinstance(doc, dict):
+                    continue
+                trigger = doc.get("on", doc.get(True))
+                if isinstance(trigger, dict):
+                    if "workflow_dispatch" not in trigger:
+                        continue
+                    inputs = (trigger.get("workflow_dispatch") or {}).get("inputs", {})
+                    if any(isinstance(v, dict) and v.get("required") and "default" not in v for v in inputs.values()):
+                        skipped.append(name)
+                        continue
+                elif not (trigger == "workflow_dispatch" or isinstance(trigger, list) and "workflow_dispatch" in trigger):
+                    continue
+                if not requested:
+                    jobs = doc.get("jobs") or {}
+                    if not isinstance(jobs, dict):
+                        continue
+                    job_labels = " ".join(str(k) + " " + str(v.get("name", "")) for k, v in jobs.items() if isinstance(v, dict))
+                    if re.search(r"deploy|publish|release|destroy", job_labels, re.I):
+                        continue
+                    if not re.search(r"build|compile|package|сборк|билд|компиляц", label + " " + job_labels, re.I):
+                        continue
+                candidates.append((wid, name))
+            except (ValueError, TypeError, AttributeError, yaml.YAMLError):
+                continue
+        if not candidates:
+            raise ValueError("Не найден подходящий build workflow с workflow_dispatch без обязательных inputs. Проверь Contents: Read и .github/workflows. " + ("Требуют inputs: " + ", ".join(skipped)[:200] if skipped else ""))
+        if len(candidates) > 1:
+            raise ValueError("Несколько сборок. Выбери одну командой .build " + repo + " ID:\n" + "\n".join(i + " · " + n[:100] for i, n in candidates[:15]))
+        return ref, candidates[0][0], candidates[0][1]
 
     @staticmethod
     def _topic(message):
@@ -112,7 +171,13 @@ class CloudBuildMod(loader.Module):
         lines = ["☁️ CloudBuild · " + item["name"],
                  "{} · #{} · {}".format(item["repo"], item["run"], run.get("head_branch", "")),
                  "Статус: " + str(run.get("conclusion") or run.get("status") or "?"), ""]
-        for j in jobs.get("jobs", [])[:8]:
+        all_jobs = jobs.get("jobs", [])
+        steps = [step for j in all_jobs for step in j.get("steps", [])]
+        if steps:
+            done = sum(step.get("status") == "completed" for step in steps)
+            bars = int(10 * done / len(steps))
+            lines.append("{}{} · {}/{} известных шагов".format("█" * bars, "░" * (10 - bars), done, len(steps)))
+        for j in all_jobs[:8]:
             state = j.get("conclusion") or j.get("status")
             symbol = "✅" if state == "success" else "❌" if state in ("failure", "cancelled", "timed_out") else "⏭" if state == "skipped" else "⏳" if state == "in_progress" else "▫️"
             lines.append("{} {} · {}".format(symbol, str(j.get("name", ""))[:90], state))
@@ -177,10 +242,9 @@ class CloudBuildMod(loader.Module):
         previous = ""
         failures = 0
         try:
-            for _ in range(max(1, 7200 // self.config["interval"])):
+            for _ in range(max(1, 7200 // self.INTERVAL)):
                 try:
                     run, report = await self._report(item)
-                    failures = 0
                     if report != previous:
                         if status_message is None:
                             status_message = await self._send(chat, topic, report)
@@ -192,13 +256,17 @@ class CloudBuildMod(loader.Module):
                         previous = report
                     if run.get("status") == "completed" and int(run.get("run_attempt") or 1) >= expected_attempt:
                         if run.get("conclusion") == "success" and self.config["auto_download"]:
-                            await self._artifacts(item, chat, topic)
+                            try:
+                                await self._artifacts(item, chat, topic)
+                            except Exception:
+                                await self._send(chat, topic, "⚠️ Сборка успешна, скачивание не завершено. .build download")
                         return
+                    failures = 0
                 except Exception as exc:
                     failures += 1
                     if failures >= 3:
                         raise exc
-                await asyncio.sleep(self.config["interval"])
+                await asyncio.sleep(self.INTERVAL)
             await self._send(chat, topic, "⏳ Мониторинг остановлен через 2 часа. .build status")
         except asyncio.CancelledError:
             raise
@@ -223,7 +291,26 @@ class CloudBuildMod(loader.Module):
         try:
             async with self._lock:
                 projects = self._projects()
-                if action == "add" and 3 <= len(args) <= 5:
+                if args and ("/" in args[0]) and len(args) <= 2:
+                    target = args[0]
+                    if target.startswith("https://github.com/"):
+                        target = target[len("https://github.com/"):].rstrip("/")
+                    if target.endswith(".git"):
+                        target = target[:-4]
+                    repo = self._repo(target)
+                    old = self._tasks.get(key)
+                    if old and not old.done():
+                        raise ValueError("В этом чате уже идёт мониторинг. .build status или .build unwatch")
+                    await utils.answer(message, "🔎 CloudBuild: ищу сборку…")
+                    ref, workflow, name = await self._discover(repo, args[1] if len(args) == 2 else None)
+                    data = await self._api("POST", "/repos/" + repo + "/actions/workflows/" + workflow + "/dispatches", {"ref": ref})
+                    if not data.get("workflow_run_id"):
+                        raise ValueError("GitHub принял запрос без ID. Проверь Actions: " + "https://github.com/" + repo + "/actions. Не запускай повторно вслепую.")
+                    item = {"name": name[:100], "repo": repo, "run": int(data["workflow_run_id"])}
+                    self._remember(key, item)
+                    self._start_watch(key, item, message)
+                    out = "✅ Запущено: " + html.escape(name[:100]) + " · " + html.escape(ref) + "\nОбновление каждые 5 сек."
+                elif action == "add" and 3 <= len(args) <= 5:
                     name, repo = args[1].lower(), self._repo(args[2])
                     if not re.fullmatch(r"[a-z0-9_-]{1,40}", name):
                         raise ValueError("NAME: латиница, цифры, _ или -")
@@ -278,7 +365,7 @@ class CloudBuildMod(loader.Module):
                             if not p["workflow"]:
                                 raise ValueError("Выбери workflow: .build workflows " + name)
                             data = await self._api("POST", base + "/actions/workflows/" + p["workflow"] + "/dispatches",
-                                                   {"ref": p["ref"], "return_run_details": True})
+                                                   {"ref": p["ref"]})
                             if not data.get("workflow_run_id"):
                                 raise ValueError("Запрос принят, но ID не получен. Проверь Actions и используй .build attach NAME RUN_ID. Не запускай повторно вслепую.")
                             rid = int(data["workflow_run_id"])
@@ -325,7 +412,10 @@ class CloudBuildMod(loader.Module):
                             await self._client.send_file(message.chat_id, str(target), force_document=True, reply_to=self._topic(message))
                         out = "✅ Логи отправлены в текущий чат"
                 else:
-                    out = ("☁️ <b>CloudBuild v1.0</b>\n"
+                    out = ("☁️ <b>CloudBuild v1.1</b>\n"
+                           "<code>.build OWNER/REPO</code> — автоматически найти и запустить сборку\n"
+                           "<code>.build https://github.com/OWNER/REPO</code>\n"
+                           "<code>.build OWNER/REPO ID</code> — если несколько workflows\n"
                            "<code>.build add NAME OWNER/REPO [WORKFLOW] [REF]</code>\n"
                            "<code>.build workflows NAME</code>\n<code>.build set NAME ID [REF]</code>\n"
                            "<code>.build start NAME</code> / <code>.build NAME</code>\n"
