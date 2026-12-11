@@ -14,7 +14,7 @@ from .. import loader, utils
 class TempMailMod(loader.Module):
     """Один временный почтовый ящик через https://mail.tm."""
     strings = {"name": "TempMail"}
-    VERSION = "1.0.0"
+    VERSION = "1.1.0"
     BASE = "https://api.mail.tm"
 
     def __init__(self):
@@ -70,10 +70,7 @@ class TempMailMod(loader.Module):
         result = await self._api("GET", "/messages?page=1", token=self._box["token"])
         return result.get("hydra:member", [])
 
-    async def _private(self, text):
-        await self._client.send_message("me", text, parse_mode=None, link_preview=False)
-
-    async def _poll(self):
+    async def _poll(self, chat_id, topic_id):
         while True:
             await asyncio.sleep(60)
             async with self._lock:
@@ -83,7 +80,7 @@ class TempMailMod(loader.Module):
                     messages = await self._messages()
                     fresh = [m for m in messages if m.get("id") and m["id"] not in self._seen]
                     if fresh:
-                        await self._private("📨 TempMail: новых писем — {}. .tm inbox".format(len(fresh)))
+                        await self._client.send_message(chat_id, "📨 TempMail: новых писем — {}. .tm inbox".format(len(fresh)), reply_to=topic_id, parse_mode=None, link_preview=False)
                     self._seen.update(m["id"] for m in messages if m.get("id"))
                     if len(self._seen) > 1000:
                         self._seen = {m["id"] for m in messages if m.get("id")}
@@ -114,12 +111,10 @@ class TempMailMod(loader.Module):
                     self._box = {"address": address, "id": self._id(account["id"]), "token": token["token"]}
                     self._seen.clear()
                     self._ids = []
-                    await self._private("📧 TempMail\n" + address + "\n\nhttps://mail.tm\nВременная почта, не для важных аккаунтов. После перезапуска модуля доступ к ящику теряется.")
-                    out = "✅ Адрес в Избранном"
+                    out = "📧 <b>TempMail</b>\n<code>" + html.escape(address) + "</code>\n\nВременный ящик. После перезапуска модуля доступ теряется."
                 elif action == "address" and len(parts) == 1:
                     self._require()
-                    await self._private(self._box["address"])
-                    out = "✅ Адрес в Избранном"
+                    out = "📧 <code>" + html.escape(self._box["address"]) + "</code>"
                 elif action == "inbox" and len(parts) == 1:
                     messages = [m for m in await self._messages() if m.get("id")][:10]
                     self._ids = [self._id(m["id"]) for m in messages]
@@ -131,8 +126,7 @@ class TempMailMod(loader.Module):
                         lines.append("Писем пока нет")
                     else:
                         lines.append("Читать: .tm read 1")
-                    await self._private("\n\n".join(lines))
-                    out = "✅ Входящие в Избранном"
+                    out = html.escape("\n\n".join(lines))
                 elif action == "read" and len(parts) == 2:
                     self._require()
                     if not re.fullmatch(r"[0-9]{1,2}", parts[1]):
@@ -143,15 +137,19 @@ class TempMailMod(loader.Module):
                     m = await self._api("GET", "/messages/" + self._ids[n - 1], token=self._box["token"])
                     body = str(m.get("text") or "Нет текстовой части письма")
                     header = "📨 {}\nОт: {}\n\n".format(str(m.get("subject") or "")[:160], str((m.get("from") or {}).get("address", ""))[:160])
-                    await self._private(header + body[:3000] + ("\n\n[Текст сокращён]" if len(body) > 3000 else ""))
-                    out = "✅ Письмо в Избранном"
+                    out = html.escape(header + body[:3000] + ("\n\n[Текст сокращён]" if len(body) > 3000 else ""))
                 elif action == "watch" and len(parts) == 2 and parts[1] in ("on", "off"):
                     if parts[1] == "on":
                         self._require()
-                        if not self._task or self._task.done():
-                            self._seen = {m["id"] for m in await self._messages() if m.get("id")}
-                            self._task = asyncio.ensure_future(self._poll())
-                        out = "✅ Уведомления включены (раз в минуту)"
+                        self._seen = {m["id"] for m in await self._messages() if m.get("id")}
+                        if self._task:
+                            self._task.cancel()
+                        reply = getattr(message, "reply_to", None)
+                        topic_id = None
+                        if getattr(reply, "forum_topic", False):
+                            topic_id = getattr(reply, "reply_to_top_id", None) or getattr(reply, "reply_to_msg_id", None)
+                        self._task = asyncio.ensure_future(self._poll(message.chat_id, topic_id))
+                        out = "✅ Уведомления включены в этом чате (раз в минуту)"
                     else:
                         if self._task:
                             self._task.cancel()
@@ -168,14 +166,14 @@ class TempMailMod(loader.Module):
                         self._task = None
                     out = "✅ Ящик удалён"
                 else:
-                    out = ("📧 <b>TempMail v1.0</b> · <a href=\"https://mail.tm\">Mail.tm</a>\n\n"
+                    out = ("📧 <b>TempMail v1.1</b> · <a href=\"https://mail.tm\">Mail.tm</a>\n\n"
                            "<code>.tm new</code> — создать ящик\n"
                            "<code>.tm address</code> — адрес\n"
                            "<code>.tm inbox</code> — входящие\n"
                            "<code>.tm read 1</code> — прочитать письмо №1\n"
                            "<code>.tm watch on/off</code> — уведомления\n"
                            "<code>.tm delete confirm</code> — удалить ящик\n\n"
-                           "Адрес и письма только в Избранном. Один ящик, токен только в RAM. "
+                           "Адрес и письма выводятся в чат команды; участники чата увидят результат. Один ящик, токен только в RAM. "
                            "После перезапуска доступ теряется.")
             await utils.answer(message, out)
         except Exception as exc:
