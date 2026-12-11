@@ -6,6 +6,8 @@ import html
 import importlib
 import json
 import re
+import secrets
+import time
 import tempfile
 from pathlib import Path
 from urllib.parse import quote, urlsplit
@@ -18,7 +20,7 @@ from .. import loader, utils
 class CloudBuildMod(loader.Module):
     """Управление сборками своих проектов через GitHub Actions."""
     strings = {"name": "CloudBuild"}
-    VERSION = "1.1.2"
+    VERSION = "1.2.0"
     API = "https://api.github.com"
     INTERVAL = 5
     MAX_FILE = 100 * 1024 * 1024
@@ -32,6 +34,7 @@ class CloudBuildMod(loader.Module):
                                validator=loader.validators.Boolean()),
         )
         self._tasks = {}
+        self._menus = {}
         self._lock = asyncio.Lock()
         self._download_lock = asyncio.Lock()
 
@@ -42,6 +45,7 @@ class CloudBuildMod(loader.Module):
         for task in list(self._tasks.values()):
             task.cancel()
         self._tasks.clear()
+        self._menus.clear()
 
     def _headers(self):
         token = self.config["token"].strip()
@@ -72,6 +76,102 @@ class CloudBuildMod(loader.Module):
         if value.split("/")[1] in (".", ".."):
             raise ValueError("Некорректный репозиторий")
         return value
+
+    async def _choose_menu(self, message, repo):
+        info = await self._api("GET", "/repos/" + repo)
+        if not (info.get("permissions") or {}).get("push"):
+            raise ValueError("Нужен доступ на запись к своему репозиторию")
+        ref = str(info.get("default_branch") or "main")
+        data = await self._api("GET", "/repos/" + repo + "/actions/workflows?per_page=100")
+        choices = {}
+        for w in data.get("workflows", []):
+            if w.get("state") != "active":
+                continue
+            name = str(w.get("name") or w.get("path") or "")[:100]
+            label = (name + " " + str(w.get("path", ""))).lower()
+            if re.search(r"deploy|publish|release|security|codeql|dependabot|cleanup|delete|destroy", label):
+                continue
+            if not re.search(r"build|compile|package|сборк|билд|компиляц", label):
+                continue
+            wid = str(int(w["id"]))
+            choices[wid] = name
+            if len(choices) >= 20:
+                break
+        if not choices:
+            raise ValueError("Не найдено активных build workflows. Можно указать имя YAML: .build " + repo + " build.yml")
+        key = self._key(message)
+        now = time.monotonic()
+        self._menus = {k: v for k, v in self._menus.items() if v["expires"] > now and k != key}
+        while len(self._menus) >= 30:
+            self._menus.pop(next(iter(self._menus)))
+        nonce = secrets.token_hex(12)
+        self._menus[key] = {"nonce": nonce, "expires": now + 600, "choices": choices,
+                            "repo": repo, "ref": ref, "chat": message.chat_id,
+                            "topic": self._topic(message)}
+        rows = []
+        for wid, name in choices.items():
+            emoji = "🪟" if re.search(r"windows|win64|win32", name, re.I) else "🐧" if re.search(r"linux|ubuntu", name, re.I) else "🛠"
+            rows.append([{"text": emoji + " " + name[:55], "callback": self._menu_build,
+                          "args": (key, nonce, wid)}])
+        rows.append([{"text": "❌ Отмена", "callback": self._menu_build, "args": (key, nonce, "")}])
+        try:
+            form = await self.inline.form(
+                text="☁️ <b>CloudBuild</b>\n\n📁 <code>" + html.escape(repo) +
+                     "</code>\n🌿 Ветка: <code>" + html.escape(ref) +
+                     "</code>\n\nВыбери сборку. Запуск только после нажатия.",
+                message=message, reply_markup=rows, force_me=True, ttl=600)
+        except Exception:
+            form = False
+        if not form:
+            self._menus.pop(key, None)
+            await self._send(message.chat_id, self._topic(message),
+                             "Inline-меню недоступно. Выбери сборку командой:\n" +
+                             "\n".join(".build " + repo + " " + wid + " — " + name for wid, name in choices.items()))
+
+    async def _menu_build(self, call, key, nonce, wid):
+        if getattr(getattr(call, "from_user", None), "id", None) != self._owner:
+            await call.answer("Только владелец", show_alert=True)
+            return
+        # A form can be consumed exactly once; replacing it invalidates old buttons.
+        async with self._lock:
+            menu = self._menus.get(key)
+            if not menu or menu["nonce"] != nonce or menu["expires"] <= time.monotonic():
+                await call.answer("Меню устарело. Введи .build ещё раз", show_alert=True)
+                return
+            if wid and wid not in menu["choices"]:
+                await call.answer("Неизвестная сборка", show_alert=True)
+                return
+            old = self._tasks.get(key)
+            if wid and old and not old.done():
+                await call.answer("В этом чате уже идёт сборка", show_alert=True)
+                return
+            self._menus.pop(key, None)
+            try:
+                await call.answer("Запускаю…" if wid else "Отменено")
+            except Exception:
+                pass
+            if not wid:
+                await call.edit("❌ CloudBuild: выбор отменён", reply_markup=[])
+                return
+            repo, ref, name = menu["repo"], menu["ref"], menu["choices"][wid]
+            try:
+                await call.edit("☁️ <b>CloudBuild</b>\nЗапускаю " + html.escape(name) + "…", reply_markup=[])
+            except Exception:
+                pass
+            try:
+                data = await self._api("POST", "/repos/" + repo + "/actions/workflows/" + wid + "/dispatches", {"ref": ref})
+                if not data.get("workflow_run_id"):
+                    raise ValueError("GitHub принял запрос без ID. Проверь https://github.com/" + repo + "/actions; не запускай повторно вслепую.")
+                item = {"name": name, "repo": repo, "run": int(data["workflow_run_id"])}
+                self._remember(key, item)
+                self._start_watch_at(key, item, menu["chat"], menu["topic"])
+                result = "✅ Запущено: " + name + "\nПроверка статуса каждые 5 сек."
+            except Exception as exc:
+                result = "❌ CloudBuild: " + (str(exc) if isinstance(exc, ValueError) else type(exc).__name__)
+            try:
+                await call.edit(html.escape(result), reply_markup=[])
+            except Exception:
+                await self._send(menu["chat"], menu["topic"], result)
 
     async def _discover(self, repo, requested=None):
         info = await self._api("GET", "/repos/" + repo)
@@ -293,11 +393,14 @@ class CloudBuildMod(loader.Module):
             await self._send(chat, topic, "❌ CloudBuild: " + (str(exc) if isinstance(exc, ValueError) else type(exc).__name__))
 
     def _start_watch(self, key, item, message, attempt=1):
+        self._start_watch_at(key, item, message.chat_id, self._topic(message), attempt)
+
+    def _start_watch_at(self, key, item, chat, topic, attempt=1):
         old = self._tasks.get(key)
         if old and not old.done():
             old.cancel()
         self._tasks = {k: t for k, t in self._tasks.items() if not t.done() and k != key}
-        self._tasks[key] = asyncio.ensure_future(self._watch(item, message.chat_id, self._topic(message), attempt))
+        self._tasks[key] = asyncio.ensure_future(self._watch(item, chat, topic, attempt))
 
     @loader.owner
     async def buildcmd(self, message):
@@ -325,8 +428,12 @@ class CloudBuildMod(loader.Module):
                     old = self._tasks.get(key)
                     if old and not old.done():
                         raise ValueError("В этом чате уже идёт мониторинг. .build status или .build unwatch")
+                    if len(args) == 1:
+                        await self._choose_menu(message, repo)
+                        return
+                    self._menus.pop(key, None)
                     await utils.answer(message, "🔎 CloudBuild: ищу сборку…")
-                    ref, workflow, name = await self._discover(repo, args[1] if len(args) == 2 else None)
+                    ref, workflow, name = await self._discover(repo, args[1])
                     data = await self._api("POST", "/repos/" + repo + "/actions/workflows/" + workflow + "/dispatches", {"ref": ref})
                     if not data.get("workflow_run_id"):
                         raise ValueError("GitHub принял запрос без ID. Проверь Actions: " + "https://github.com/" + repo + "/actions. Не запускай повторно вслепую.")
@@ -436,8 +543,8 @@ class CloudBuildMod(loader.Module):
                             await self._client.send_file(message.chat_id, str(target), force_document=True, reply_to=self._topic(message))
                         out = "✅ Логи отправлены в текущий чат"
                 else:
-                    out = ("☁️ <b>CloudBuild v1.1.2</b>\n"
-                           "<code>.build OWNER/REPO</code> — автоматически найти и запустить сборку\n"
+                    out = ("☁️ <b>CloudBuild v1.2</b>\n"
+                           "<code>.build OWNER/REPO</code> — меню выбора сборки\n"
                            "<code>.build https://github.com/OWNER/REPO</code>\n"
                            "<code>.build OWNER/REPO windows</code> / <code>linux</code> — платформа\n"
                            "<code>.build OWNER/REPO ID</code> или имя YAML — прямой выбор\n"
