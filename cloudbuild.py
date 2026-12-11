@@ -18,7 +18,7 @@ from .. import loader, utils
 class CloudBuildMod(loader.Module):
     """Управление сборками своих проектов через GitHub Actions."""
     strings = {"name": "CloudBuild"}
-    VERSION = "1.1.1"
+    VERSION = "1.1.2"
     API = "https://api.github.com"
     INTERVAL = 5
     MAX_FILE = 100 * 1024 * 1024
@@ -74,19 +74,27 @@ class CloudBuildMod(loader.Module):
         return value
 
     async def _discover(self, repo, requested=None):
-        importlib.invalidate_caches()
-        try:
-            yaml = importlib.import_module("yaml")
-        except ImportError:
-            raise ValueError("PyYAML пока недоступен текущему Python. Проверь установку пакета в окружении Hikka; перезапуск не выполняется автоматически.")
         info = await self._api("GET", "/repos/" + repo)
         if not (info.get("permissions") or {}).get("push"):
             raise ValueError("Нужен доступ на запись к своему репозиторию")
         ref = str(info.get("default_branch") or "main")
         base = "/repos/" + repo
+        if requested and requested not in ("windows", "linux"):
+            if not re.fullmatch(r"[0-9]+|[A-Za-z0-9_.-]+\.ya?ml", requested):
+                raise ValueError("Укажи ID или имя workflow-файла")
+            w = await self._api("GET", base + "/actions/workflows/" + quote(requested, safe=""))
+            if w.get("state") != "active":
+                raise ValueError("Workflow отключён")
+            return ref, str(w["id"]), str(w.get("name") or requested)
+        importlib.invalidate_caches()
+        try:
+            yaml = importlib.import_module("yaml")
+        except ImportError:
+            raise ValueError("PyYAML недоступен. Можно указать имя workflow явно: .build " + repo + " build.yml")
         listing = await self._api("GET", base + "/actions/workflows?per_page=100")
         candidates = []
         skipped = []
+        errors = []
         for w in listing.get("workflows", [])[:100]:
             if w.get("state") != "active":
                 continue
@@ -95,14 +103,16 @@ class CloudBuildMod(loader.Module):
             name = str(w.get("name") or path)
             if not re.fullmatch(r"\.github/workflows/[A-Za-z0-9_.-]+\.ya?ml", path):
                 continue
-            if requested and requested not in (wid, path.rsplit("/", 1)[-1]):
-                continue
             label = (name + " " + path).lower()
-            if not requested and re.search(r"deploy|publish|release|security|codeql|dependabot|cleanup|delete", label):
+            if requested and requested not in label:
+                continue
+            if re.search(r"deploy|publish|release|security|codeql|dependabot|cleanup|delete", label):
                 continue
             try:
                 obj = await self._api("GET", base + "/contents/" + quote(path, safe="/") + "?ref=" + quote(ref, safe=""))
-                raw = base64.b64decode(obj.get("content", ""))
+                if not obj.get("content"):
+                    raise ValueError("API не вернул содержимое YAML")
+                raw = base64.b64decode(obj["content"])
                 if len(raw) > 131072:
                     continue
                 doc = yaml.safe_load(raw)
@@ -118,20 +128,24 @@ class CloudBuildMod(loader.Module):
                         continue
                 elif not (trigger == "workflow_dispatch" or isinstance(trigger, list) and "workflow_dispatch" in trigger):
                     continue
-                if not requested:
-                    jobs = doc.get("jobs") or {}
-                    if not isinstance(jobs, dict):
-                        continue
-                    job_labels = " ".join(str(k) + " " + str(v.get("name", "")) for k, v in jobs.items() if isinstance(v, dict))
-                    if re.search(r"deploy|publish|release|destroy", job_labels, re.I):
-                        continue
-                    if not re.search(r"build|compile|package|сборк|билд|компиляц", label + " " + job_labels, re.I):
-                        continue
+                jobs = doc.get("jobs") or {}
+                if not isinstance(jobs, dict):
+                    continue
+                job_labels = " ".join(str(k) + " " + str(v.get("name", "")) for k, v in jobs.items() if isinstance(v, dict))
+                if re.search(r"deploy|publish|release|destroy", job_labels, re.I):
+                    continue
+                if not re.search(r"build|compile|package|сборк|билд|компиляц", label + " " + job_labels, re.I):
+                    continue
                 candidates.append((wid, name))
-            except (ValueError, TypeError, AttributeError, yaml.YAMLError):
+            except (ValueError, TypeError, AttributeError, yaml.YAMLError) as exc:
+                errors.append(name[:80] + ": " + (str(exc)[:150] if isinstance(exc, ValueError) else type(exc).__name__))
                 continue
         if not candidates:
-            raise ValueError("Не найден подходящий build workflow с workflow_dispatch без обязательных inputs. Проверь Contents: Read и .github/workflows. " + ("Требуют inputs: " + ", ".join(skipped)[:200] if skipped else ""))
+            raise ValueError("Не найден подходящий workflow. " + ("Ошибки чтения: " + "; ".join(errors[:4]) if errors else "Проверь workflow_dispatch и Contents: Read.") + (" Требуют inputs: " + ", ".join(skipped)[:200] if skipped else "") + "\nМожно выбрать файл явно: .build " + repo + " ИМЯ.yml")
+        if len(candidates) > 1 and not requested:
+            windows = [c for c in candidates if re.search(r"windows|win64|win32", c[1], re.I)]
+            if len(windows) == 1:
+                return ref, windows[0][0], windows[0][1]
         if len(candidates) > 1:
             raise ValueError("Несколько сборок. Выбери одну командой .build " + repo + " ID:\n" + "\n".join(i + " · " + n[:100] for i, n in candidates[:15]))
         return ref, candidates[0][0], candidates[0][1]
@@ -299,7 +313,12 @@ class CloudBuildMod(loader.Module):
                 if args and ("/" in args[0]) and len(args) <= 2:
                     target = args[0]
                     if target.startswith("https://github.com/"):
-                        target = target[len("https://github.com/"):].rstrip("/")
+                        parsed = urlsplit(target)
+                        if parsed.netloc != "github.com":
+                            raise ValueError("Нужна ссылка github.com")
+                        target = parsed.path.strip("/")
+                        if target.endswith("/actions"):
+                            target = target[:-len("/actions")]
                     if target.endswith(".git"):
                         target = target[:-4]
                     repo = self._repo(target)
@@ -417,10 +436,11 @@ class CloudBuildMod(loader.Module):
                             await self._client.send_file(message.chat_id, str(target), force_document=True, reply_to=self._topic(message))
                         out = "✅ Логи отправлены в текущий чат"
                 else:
-                    out = ("☁️ <b>CloudBuild v1.1.1</b>\n"
+                    out = ("☁️ <b>CloudBuild v1.1.2</b>\n"
                            "<code>.build OWNER/REPO</code> — автоматически найти и запустить сборку\n"
                            "<code>.build https://github.com/OWNER/REPO</code>\n"
-                           "<code>.build OWNER/REPO ID</code> — если несколько workflows\n"
+                           "<code>.build OWNER/REPO windows</code> / <code>linux</code> — платформа\n"
+                           "<code>.build OWNER/REPO ID</code> или имя YAML — прямой выбор\n"
                            "<code>.build add NAME OWNER/REPO [WORKFLOW] [REF]</code>\n"
                            "<code>.build workflows NAME</code>\n<code>.build set NAME ID [REF]</code>\n"
                            "<code>.build start NAME</code> / <code>.build NAME</code>\n"
