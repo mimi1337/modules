@@ -11,7 +11,7 @@ import signal
 import stat
 import time
 from pathlib import Path
-from urllib.parse import urlsplit, quote
+from urllib.parse import urlsplit, quote, parse_qs
 
 import aiohttp
 from .. import loader, utils
@@ -21,13 +21,15 @@ from .. import loader, utils
 class WebIDEMod(loader.Module):
     """Личный VS Code в браузере через code-server."""
     strings = {"name": "WebIDE"}
-    VERSION = "1.0.0"
+    VERSION = "1.1.0"
 
     def __init__(self):
         self.config = loader.ModuleConfig(
             loader.ConfigValue("root", "/data/runtime/webide", "Постоянная папка IDE и проектов."),
             loader.ConfigValue("port", 8765, "Порт code-server.",
                                validator=loader.validators.Integer(minimum=1024, maximum=65535)),
+            loader.ConfigValue("instabox_access", True, "Временная приватная ссылка Instabox через host helper (порт 8765).",
+                               validator=loader.validators.Boolean()),
             loader.ConfigValue("public_url", "", "Свой HTTPS-адрес доверенного reverse proxy. Не вставляй секретные URL."),
             loader.ConfigValue("docker_bind", False, "Слушать интерфейсы контейнера. Только при защищённом прокси или публикации порта на localhost хоста.",
                                validator=loader.validators.Boolean()),
@@ -36,13 +38,17 @@ class WebIDEMod(loader.Module):
         self._lock = asyncio.Lock()
         self._started = 0
         self._port = None
+        self._token_url = None
 
     async def client_ready(self):
         self._owner = (await self._client.get_me()).id
 
     async def on_unload(self):
         async with self._lock:
-            await self._stop()
+            try:
+                await self._close()
+            except Exception:
+                pass
 
     def _root(self):
         root = Path(str(self.config["root"])).expanduser()
@@ -96,6 +102,60 @@ class WebIDEMod(loader.Module):
         except (aiohttp.ClientError, asyncio.TimeoutError):
             return False
 
+    async def _access(self, command):
+        socket_path = "/data/runtime/webide-access/control.sock"
+        try:
+            reader, writer = await asyncio.wait_for(
+                asyncio.open_unix_connection(socket_path), timeout=3)
+        except (OSError, asyncio.TimeoutError):
+            raise ValueError("Host helper недоступен. Запусти webide_host_helper.py на VPS")
+        try:
+            writer.write((command + "\n").encode("ascii"))
+            await writer.drain()
+            raw = await asyncio.wait_for(reader.readline(), timeout=90)
+            if not raw or len(raw) > 8192:
+                raise ValueError("Некорректный ответ host helper")
+            result = json.loads(raw)
+            if not result.get("ok"):
+                raise ValueError("Instabox: " + str(result.get("error") or "операция не удалась"))
+            if command == "publish":
+                url = str(result.get("url") or "")
+                p = urlsplit(url)
+                if (p.scheme != "https" or not p.hostname or not p.hostname.endswith(".instabox.tech")
+                        or not p.hostname.startswith("8765-") or p.username or p.password
+                        or p.fragment or p.port not in (None, 443)
+                        or not parse_qs(p.query).get("_token")):
+                    raise ValueError("Instabox не вернул проверенную приватную ссылку")
+                return url
+        finally:
+            writer.close()
+            try:
+                await writer.wait_closed()
+            except OSError:
+                pass
+
+    async def _open_access(self):
+        if not self.config["instabox_access"]:
+            return
+        if self._port != 8765:
+            raise ValueError("Instabox helper настроен только на порт 8765")
+        if not self._token_url:
+            try:
+                self._token_url = await self._access("publish")
+            except Exception:
+                await self._stop()
+                raise
+
+    async def _close(self):
+        revoke = self.config["instabox_access"] or bool(self._token_url)
+        self._token_url = None
+        await self._stop()
+        if revoke:
+            try:
+                await self._access("revoke")
+            except Exception:
+                raise ValueError("IDE остановлена, но отзыв ссылки не подтверждён. На VPS: instabox port unpublish hikka 8765")
+
     async def _start(self):
         if self._running():
             return
@@ -114,7 +174,10 @@ class WebIDEMod(loader.Module):
             writer.close()
             await writer.wait_closed()
             raise ValueError("Порт уже занят. Останови старую IDE или выбери другой port.")
-        bind = "0.0.0.0" if self.config["docker_bind"] else "127.0.0.1"
+        if self.config["instabox_access"] and port != 8765:
+            raise ValueError("Instabox helper настроен только на порт 8765")
+        self._token_url = None
+        bind = "0.0.0.0" if self.config["docker_bind"] or self.config["instabox_access"] else "127.0.0.1"
         self._proc = await asyncio.create_subprocess_exec(
             executable, "--config", str(cfg), "--auth", "password",
             "--bind-addr", "{}:{}".format(bind, port),
@@ -159,6 +222,13 @@ class WebIDEMod(loader.Module):
         self._port = None
 
     def _url(self, folder=None):
+        if self.config["instabox_access"]:
+            if not self._token_url:
+                raise ValueError("Приватная ссылка не создана")
+            url = self._token_url
+            if folder:
+                url += "&folder=" + quote(str(folder), safe="")
+            return url
         url = str(self.config["public_url"]).strip()
         if url:
             parsed = urlsplit(url)
@@ -228,13 +298,17 @@ class WebIDEMod(loader.Module):
                         if not folder.is_dir() or folder.is_symlink():
                             raise ValueError("Проект не найден")
                     await self._start()
+                    await self._open_access()
                     url = self._url(folder)
                     out = "💻 <b>MiMi WebIDE</b>\n✅ code-server запущен\n<a href=\"" + html.escape(url, quote=True) + "\">Открыть VS Code</a>"
-                    if not self.config["public_url"]:
+                    if self.config["instabox_access"]:
+                        out += "\n🔐 Временная приватная ссылка. .ide stop отзывает доступ. Не пересылай ссылку посторонним: токен виден участникам чата."
+                    elif not self.config["public_url"]:
                         out += "\n🔒 Локальный адрес: нужен SSH forwarding или настроенный HTTPS proxy."
                 elif action == "stop" and len(args) == 1:
-                    await self._stop()
-                    out = "🛑 WebIDE остановлена"
+                    revoke = self.config["instabox_access"] or bool(self._token_url)
+                    await self._close()
+                    out = "🛑 WebIDE остановлена" + ("\n🔒 Публикация порта отозвана" if revoke else "")
                 elif action == "clone" and len(args) == 2:
                     await utils.answer(message, "📥 Клонирую проект…")
                     dest = await self._clone(args[1])
@@ -249,7 +323,7 @@ class WebIDEMod(loader.Module):
                     if running:
                         out += "\nHealth: " + ("OK" if await self._health(self._port) else "нет ответа")
                 else:
-                    out = ("💻 <b>MiMi WebIDE v1.0</b>\n\n"
+                    out = ("💻 <b>MiMi WebIDE v1.1</b>\n\n"
                            "<code>.ide start</code> — запустить\n"
                            "<code>.ide open [проект]</code> — открыть\n"
                            "<code>.ide clone owner/repo</code> — клонировать публичный репозиторий\n"
@@ -259,7 +333,7 @@ class WebIDEMod(loader.Module):
                            "<code>.config WebIDE</code> — настройки\n\n"
                            "Пароль хранится в config.yaml в root. Не публикуется в Telegram. "
                            "IDE запускается отдельным процессом, но не является песочницей: её терминал имеет права пользователя Hikka. "
-                           "Для доступа извне нужен защищённый прокси или SSH forwarding.")
-            await utils.answer(message, out)
+                           "Instabox: host helper выдаёт новую ссылку при запуске и отзывает её при .ide stop. Закрытие вкладки не останавливает IDE. Без helper нужен защищённый прокси или SSH forwarding.")
+            await utils.answer(message, out, link_preview=False)
         except Exception as exc:
             await utils.answer(message, "❌ WebIDE: " + html.escape(str(exc) if isinstance(exc, ValueError) else type(exc).__name__))
