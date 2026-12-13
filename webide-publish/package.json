@@ -1,0 +1,43 @@
+{
+  "name": "mimi-github-publish",
+  "displayName": "MiMi GitHub Publish",
+  "description": "Publish WebIDE projects using local GitSync",
+  "version": "1.0.0",
+  "publisher": "mimi",
+  "engines": {
+    "vscode": "^1.74.0"
+  },
+  "categories": [
+    "Other"
+  ],
+  "main": "./extension.js",
+  "extensionKind": [
+    "workspace"
+  ],
+  "activationEvents": [
+    "onStartupFinished",
+    "onCommand:mimi.publish"
+  ],
+  "capabilities": {
+    "untrustedWorkspaces": {
+      "supported": false
+    }
+  },
+  "contributes": {
+    "commands": [
+      {
+        "command": "mimi.publish",
+        "title": "MiMi: Publish to GitHub",
+        "icon": "$(cloud-upload)"
+      }
+    ],
+    "menus": {
+      "scm/title": [
+        {
+          "command": "mimi.publish",
+          "group": "navigation"
+        }
+      ]
+    }
+  }
+}
