@@ -58,6 +58,58 @@ function activate(context) {
   item.tooltip = 'Save, scan, commit and push the selected WebIDE project';
   item.command = 'mimi.publish';
   item.show();
+  const previewItem = vscode.window.createStatusBarItem('mimi.preview', vscode.StatusBarAlignment.Left, 96);
+  previewItem.name = 'MiMi Website Preview';
+  previewItem.text = '$(globe) Preview Website';
+  previewItem.tooltip = 'Open local HTML from WebIDE without GitHub';
+  previewItem.command = 'mimi.preview';
+  previewItem.show();
+  let previewBusy = false;
+  context.subscriptions.push(previewItem, vscode.commands.registerCommand('mimi.preview', async (uri) => {
+    if (previewBusy) return;
+    if (!vscode.workspace.isTrusted) return vscode.window.showWarningMessage('Trust your own workspace first.');
+    previewBusy = true;
+    try {
+      if (!await vscode.workspace.saveAll(false)) throw new Error('Could not save all files.');
+      const info = await rpc({op:'list'});
+      const active = uri && uri.fsPath ? uri : vscode.window.activeTextEditor?.document.uri;
+      let name, folder, entry = 'index.html';
+      if (active && /\.html?$/i.test(active.fsPath)) {
+        const rel = path.relative(info.root,active.fsPath);
+        const parts = rel.split(path.sep);
+        if (parts.length >= 2 && info.projects.includes(parts[0]) && !path.isAbsolute(rel)) {
+          name = parts.shift();
+          entry = parts.pop();
+          folder = parts.join('/') || '.';
+        }
+      }
+      if (!name) {
+        name = await project();
+        if (!name) return;
+        const data = await rpc({op:'preview_list',name});
+        if (!data.folders.length) throw new Error('No index.html found. Open your HTML file first.');
+        folder = data.folders.length===1 ? data.folders[0] : await vscode.window.showQuickPick(data.folders,{placeHolder:'Choose website folder'});
+        if (folder===undefined) return;
+      }
+      previewItem.text='$(sync~spin) Opening preview...';
+      const result=await rpc({op:'preview_start',name,folder,entry});
+      const url=vscode.Uri.parse(result.url);
+      if(url.scheme!=='https') throw new Error('Private HTTPS WebIDE is required.');
+      if(!await vscode.env.openExternal(url)) throw new Error('Could not open browser tab.');
+    } catch(e) {
+      vscode.window.showErrorMessage('MiMi Preview: '+String(e.message||e).slice(0,350));
+    } finally {
+      previewItem.text='$(globe) Preview Website';
+      previewBusy=false;
+    }
+  }),vscode.commands.registerCommand('mimi.previewStop',async()=>{
+    try{
+      const name=await project();
+      if(!name)return;
+      await rpc({op:'preview_stop',name});
+      vscode.window.showInformationMessage('Website preview stopped.');
+    }catch(e){vscode.window.showErrorMessage('MiMi Preview: '+String(e.message||e).slice(0,350));}
+  }));
   const releaseItem = vscode.window.createStatusBarItem('mimi.release', vscode.StatusBarAlignment.Left, 94);
   releaseItem.name = 'MiMi GitHub Release';
   releaseItem.text = '$(package) GitHub Release';
