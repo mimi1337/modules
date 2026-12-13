@@ -1,21 +1,24 @@
 # meta developer: @hardst1ly
 # scope: hikka_only
 # SPDX-License-Identifier: AGPL-3.0-or-later
-"""Text-only manual BFG bridge for Hikka. No automatic farming."""
+"""Manual BFG bridge with owner-only original game actions."""
 import asyncio
+import html
 import re
 import time
 from collections import OrderedDict
 
+from telethon import events
+from telethon.tl.types import KeyboardButtonCallback, KeyboardButton
 from telethon.errors import FloodWaitError, MessageNotModifiedError
 from .. import loader
 
-__version__ = (2, 3, 0)
+__version__ = (2, 4, 0)
 
 
 @loader.tds
 class MiMiBFGMod(loader.Module):
-    """Use !команда to play BFG from any chat. No inline interface."""
+    """Use !команда with original BFG game buttons, without ad links."""
     strings = {"name": "MiMiBFG"}
     BOT = "@bforgame_bot"
     ALIASES = {"б": "баланс"}
@@ -28,6 +31,7 @@ class MiMiBFGMod(loader.Module):
         self._wait_until = 0.0
         self._closing = False
         self._seen = OrderedDict()
+        self._generation = 0
 
     async def client_ready(self):
         self._owner = int((await self._client.get_me()).id)
@@ -154,14 +158,159 @@ class MiMiBFGMod(loader.Module):
                 break
             await origin.reply(chunk, parse_mode=None, link_preview=False)
 
-    async def _send(self, origin, bot, command):
+    @classmethod
+    def _button_signature(cls, button):
+        raw = button.button
+        label = str(getattr(raw, "text", "") or "").strip()
+        if (not label or cls._PROMO.search(label) or cls._URL.search(label)
+                or cls._MENTION.search(label)):
+            return None
+        if isinstance(raw, KeyboardButtonCallback):
+            if getattr(raw, "requires_password", False):
+                return None
+            data = bytes(raw.data)
+            if re.search(rb"(?:^|[_:-])(?:ads?|advert|promo)(?:$|[_:-])", data, re.I):
+                return None
+            return ("callback", label, data)
+        if isinstance(raw, KeyboardButton):
+            return ("text", label)
+        return None
+
+    def _markup(self, response, generation):
+        rows = []
+        for i, row in enumerate(response.buttons or []):
+            buttons = []
+            for j, button in enumerate(row):
+                signature = self._button_signature(button)
+                if signature is None:
+                    continue
+                buttons.append({
+                    "text": signature[1][:64],
+                    "callback": self._game_click,
+                    "args": (generation, response.id, i, j, signature),
+                })
+            if buttons:
+                rows.append(buttons)
+        return rows
+
+    def _game_text(self, response):
+        return (self._clean_response(response.raw_text, response.entities)
+                or "BFG не прислал игрового текста без ссылок и рекламы.")
+
+    @staticmethod
+    def _inline_text(text):
+        # Escape all original content: never introduce HTML links.
+        result, units = [], 0
+        for char in text:
+            size = 2 if ord(char) > 0xFFFF else 1
+            if units + size > 4050:
+                result.append("\n…")
+                break
+            result.append(char)
+            units += size
+        return html.escape("".join(result))
+
+    async def _request(self, bot, command):
         await self._throttle()
         async with self._client.conversation(bot, timeout=25, total_timeout=35,
                                              exclusive=True) as conv:
             sent = await conv.send_message(command, parse_mode=None)
-            response = await conv.get_response(sent)
-        text = self._clean_response(response.raw_text, response.entities)
-        await self._reply(origin, text or "BFG не прислал игрового текста без ссылок и рекламы.")
+            return await conv.get_response(sent)
+
+    async def _send(self, origin, bot, command):
+        self._generation += 1
+        response = await self._request(bot, command)
+        text = self._game_text(response)
+        rows = self._markup(response, self._generation)
+        if rows and not self._closing:
+            # A regular user message cannot have inline buttons. Hikka
+            # replaces it with an inline message only when actions exist.
+            try:
+                form = await self.inline.form(
+                    text=self._inline_text(text),
+                    message=origin,
+                    reply_markup=rows,
+                    force_me=True,
+                    manual_security=True,
+                    ttl=900,
+                    silent=True,
+                )
+                if form:
+                    return
+            except Exception:
+                pass
+            text += "\n\nКнопки недоступны в этом чате."
+        await self._reply(origin, text)
+
+    async def _callback_response(self, bot, msg, i, j):
+        future = asyncio.get_running_loop().create_future()
+        new = events.NewMessage(chats=bot, incoming=True)
+        edit = events.MessageEdited(chats=bot, incoming=True)
+        async def on_new(event):
+            if not future.done() and event.message.id > msg.id:
+                future.set_result(event.message)
+        async def on_edit(event):
+            if not future.done() and event.message.id == msg.id:
+                future.set_result(event.message)
+        self._client.add_event_handler(on_new, new)
+        self._client.add_event_handler(on_edit, edit)
+        try:
+            answer = await asyncio.wait_for(msg.click(i, j), 20)
+            notice = self._clean_response(getattr(answer, "message", "") or "")
+            try:
+                response = await asyncio.wait_for(asyncio.shield(future), 5)
+            except asyncio.TimeoutError:
+                response = await self._client.get_messages(bot, ids=msg.id)
+            return response, notice
+        finally:
+            self._client.remove_event_handler(on_new, new)
+            self._client.remove_event_handler(on_edit, edit)
+            if not future.done():
+                future.cancel()
+
+    async def _game_click(self, call, generation, message_id, i, j, expected):
+        if self._closing or getattr(call.from_user, "id", None) != self._owner:
+            return await call.answer("Только владелец аккаунта.", show_alert=True)
+        if generation != self._generation:
+            return await call.answer("Повтори игровую команду: кнопки устарели.", show_alert=True)
+        if self._lock.locked():
+            return await call.answer("Дождись предыдущего ответа.")
+        async with self._lock:
+            if generation != self._generation:
+                return await call.answer("Кнопки устарели.", show_alert=True)
+            self._generation += 1
+            try:
+                bot = await self._entity()
+                msg = await self._client.get_messages(bot, ids=message_id)
+                if (not msg or not msg.buttons or i >= len(msg.buttons)
+                        or j >= len(msg.buttons[i])
+                        or self._button_signature(msg.buttons[i][j]) != expected):
+                    return await call.answer("BFG изменил кнопки. Повтори команду.", show_alert=True)
+                await call.answer()
+                if expected[0] == "text":
+                    response = await self._request(bot, expected[1])
+                    notice = ""
+                else:
+                    await self._throttle()
+                    response, notice = await self._callback_response(bot, msg, i, j)
+                if self._closing:
+                    return
+                if not response:
+                    await call.edit("Нет нового ответа. Проверь BFG перед повтором.", reply_markup=[])
+                    return
+                text = self._game_text(response)
+                if notice and notice not in text:
+                    text = notice + "\n\n" + text
+                await call.edit(
+                    self._inline_text(text),
+                    reply_markup=self._markup(response, self._generation),
+                    disable_web_page_preview=True,
+                )
+            except FloodWaitError as exc:
+                self._wait_until = time.monotonic() + max(1, exc.seconds)
+                await call.edit("FloodWait: {} сек. Повтори команду позже.".format(exc.seconds), reply_markup=[])
+            except Exception:
+                await call.edit("Действие не подтверждено. Проверь ЛС BFG перед повтором.", reply_markup=[])
 
     async def _dispatch(self, message, command):
         if self._closing or self._owner is None or not message.out or message.sender_id != self._owner:
