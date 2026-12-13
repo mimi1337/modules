@@ -6,10 +6,10 @@ import asyncio
 import time
 from collections import OrderedDict
 
-from telethon.errors import FloodWaitError
+from telethon.errors import FloodWaitError, MessageNotModifiedError
 from .. import loader
 
-__version__ = (2, 1, 0)
+__version__ = (2, 1, 1)
 
 
 @loader.tds
@@ -56,13 +56,27 @@ class MiMiBFGMod(loader.Module):
     async def _reply(self, origin, text):
         if self._closing:
             return
-        # Telegram text limit is measured in UTF-16 code units.
+        # Edit the original command instead of sending a second message.
+        # Keep Telegram's UTF-16 limit without splitting surrogate pairs.
         text = str(text)
-        for start in range(0, len(text), 1750):
+        chunks = []
+        start = units = 0
+        for index, char in enumerate(text):
+            size = 2 if ord(char) > 0xFFFF else 1
+            if units + size > 4096:
+                chunks.append(text[start:index])
+                start, units = index, 0
+            units += size
+        chunks.append(text[start:])
+        try:
+            await origin.edit(chunks[0], parse_mode=None, link_preview=False)
+        except MessageNotModifiedError:
+            pass
+        # Only responses exceeding the Telegram message limit need extra messages.
+        for chunk in chunks[1:]:
             if self._closing:
                 break
-            await origin.reply(text[start:start+1750],
-                               parse_mode=None, link_preview=False)
+            await origin.reply(chunk, parse_mode=None, link_preview=False)
 
     async def _send(self, origin, bot, command):
         await self._throttle()
