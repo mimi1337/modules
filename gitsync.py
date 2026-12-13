@@ -21,7 +21,7 @@ from .. import loader, utils
 class GitSyncMod(loader.Module):
     """GitHub + WebIDE: clone, commit, push, pull, branches."""
     strings = {"name": "GitSync"}
-    VERSION = "1.0.0"
+    VERSION = "1.1.0"
     ROOT = Path("/data/runtime/gitsync")
     LIMIT = 2 * 1024 * 1024
     REPO = re.compile(r"[A-Za-z0-9][A-Za-z0-9-]{0,38}/[A-Za-z0-9_.-]{1,100}\Z")
@@ -339,7 +339,7 @@ class GitSyncMod(loader.Module):
                     raise ValueError("GitHub API HTTP " + str(response.status))
                 return await response.json()
 
-    async def _create(self, name, repo_name):
+    async def _create(self, name, repo_name, private=True):
         p = self._project(name)
         if not re.fullmatch(r"[A-Za-z0-9_.-]{1,100}", repo_name) or repo_name in (".", ".."):
             raise ValueError("Некорректное имя репозитория")
@@ -348,63 +348,152 @@ class GitSyncMod(loader.Module):
         await self._repo(name)
         if "origin" in (await self._txt(p, "remote")).splitlines():
             raise ValueError("origin уже существует")
-        result = await self._api("POST", "/user/repos", {"name": repo_name, "private": True, "auto_init": False})
+        result = await self._api("POST", "/user/repos", {"name": repo_name, "private": private, "auto_init": False})
         url = self._url(result["full_name"])
         try:
             await self._git(p, "remote", "add", "origin", url)
         except Exception:
-            raise ValueError("Приватный репозиторий создан, но origin не добавлен: " + url)
-        return "✅ Создан приватный репозиторий: " + url + "\nСледом .gs commit и .gs push"
+            raise ValueError("Репозиторий создан, но origin не добавлен: " + url)
+        return "✅ Создан " + ("приватный" if private else "публичный") + " репозиторий: " + url + "\norigin подключён. Следом Commit и Push."
 
     async def _dashboard(self, name):
+        p = self._project(name)
+        prefix = "🐙 <b>GitSync · " + html.escape(name) + "</b>"
+        if not (p / ".git").exists():
+            return prefix + "\n📁 Локальный проект, Git ещё не настроен.\nСоздай репозиторий или инициализируй Git."
         p = await self._repo(name)
         branch = await self._branch(p)
         status = await self._txt(p, "status", "--short", "--branch")
-        return ("🐙 <b>GitSync · " + html.escape(name) + "</b>\n🌿 " + html.escape(branch)
+        remotes = (await self._txt(p, "remote")).splitlines()
+        return (prefix + "\n🌿 " + html.escape(branch)
+                + "\n" + ("🔗 origin подключён" if "origin" in remotes else "⚪ origin не настроен")
                 + "\n<pre>" + html.escape(self._redact(status)[:1800]) + "</pre>")
 
+    def _cb(self, text, name, action, *extra):
+        return {"text": text, "callback": self._panel, "args": (name, action, *extra)}
+
     def _buttons(self, name):
-        return [[{"text": "📤 Push", "callback": self._panel, "args": (name, "push_confirm")},
-                 {"text": "📥 Pull", "callback": self._panel, "args": (name, "pull")}],
-                [{"text": "📝 Commit", "callback": self._panel, "args": (name, "commit")},
-                 {"text": "🔍 Diff stat", "callback": self._panel, "args": (name, "diff")}],
-                [{"text": "🌿 Ветки", "callback": self._panel, "args": (name, "branches")},
-                 {"text": "📜 История", "callback": self._panel, "args": (name, "history")}],
-                [{"text": "💻 WebIDE", "callback": self._panel, "args": (name, "ide")},
-                 {"text": "🔄 Обновить", "callback": self._panel, "args": (name, "status")}]]
- 
-    async def _panel(self, call, name, action):
+        p = self._project(name)
+        back = self._cb("⬅ Проекты", name, "menu")
+        if not (p / ".git").exists():
+            return [[self._cb("➕ Создать репозиторий", name, "create_menu")],
+                    [self._cb("📁 Git init", name, "init")], [back]]
+        return [[self._cb("📤 Push", name, "push_confirm"), self._cb("📥 Pull", name, "pull")],
+                [self._cb("📝 Commit", name, "commit_confirm"), self._cb("🔍 Diff stat", name, "diff")],
+                [self._cb("🌿 Ветки", name, "branches"), self._cb("📜 История", name, "history")],
+                [self._cb("➕ Создать репозиторий", name, "create_menu"), self._cb("💻 WebIDE", name, "ide")],
+                [back, self._cb("🔄 Обновить", name, "status")]]
+
+    def _menu(self, page=0):
+        projects = sorted(p for p in self._projects().iterdir()
+                          if p.is_dir() and not p.is_symlink() and not p.name.startswith(".")
+                          and len(p.name) <= 150 and p.name.isprintable() and "\\" not in p.name)
+        pages = max(1, (len(projects) + 7) // 8)
+        page = max(0, min(page, pages - 1))
+        rows = [[self._cb(("🐙 " if (p / ".git").is_dir() else "📁 ") + p.name[:45], p.name, "status")]
+                for p in projects[page*8:(page+1)*8]]
+        nav = []
+        if page:
+            nav.append(self._cb("◀", "", "menu", page-1))
+        if page+1 < pages:
+            nav.append(self._cb("▶", "", "menu", page+1))
+        if nav:
+            rows.append(nav)
+        rows.append([self._cb("➕ Новый репозиторий", "", "new_help"),
+                     self._cb("🔄 Обновить", "", "menu", page)])
+        return ("🐙 <b>GitSync v1.1</b>\n" +
+                ("🟢 PAT настроен" if self._token() else "⚪ PAT не настроен") +
+                "\nПроекты WebIDE: {} · {}/{}\n".format(len(projects), page+1, pages) +
+                ("Выбери проект." if projects else "Создай папку в IDE или используй .gs create NAME."), rows)
+
+    async def _panel(self, call, name, action, *extra):
         if getattr(getattr(call, "from_user", None), "id", None) != self._owner:
             await call.answer("Только владелец", show_alert=True)
             return
         await call.answer()
+        rows = [[self._cb("⬅ Проекты", "", "menu")]]
         try:
             async with self._lock:
-                p = await self._repo(name)
-                if action == "push_confirm":
-                    await call.edit("Отправить коммиты на origin? Проверь содержимое проекта.",
-                                    reply_markup=[[{"text": "Подтвердить push", "callback": self._panel, "args": (name, "push")},
-                                                   {"text": "Отмена", "callback": self._panel, "args": (name, "status")}]])
-                    return
-                if action == "push":
-                    out = await self._push(p)
-                elif action == "pull":
-                    out = await self._pull(p)
-                elif action == "commit":
-                    out = "Коммит: <code>.gs commit " + html.escape(shlex.quote(name)) + " Update</code>"
-                elif action == "ide":
-                    out = "Открыть проект: <code>.ide open " + html.escape(name) + "</code>"
-                elif action == "diff":
-                    out = "<pre>" + html.escape(self._redact(await self._txt(p, "diff", "--stat", "HEAD", check=False))[:1800] or "Нет изменений") + "</pre>"
-                elif action == "branches":
-                    out = "<pre>" + html.escape(self._redact(await self._txt(p, "branch", "-a", "--no-color"))[:1800]) + "</pre>"
-                elif action == "history":
-                    out = "<pre>" + html.escape(self._redact(await self._txt(p, "log", "-10", "--oneline", check=False))[:1800]) + "</pre>"
+                if action == "menu":
+                    out, rows = self._menu(extra[0] if extra else 0)
+                elif action == "new_help":
+                    out = ("➕ <b>Новый репозиторий</b>\n"
+                           "<code>.gs create myproject</code>\n"
+                           "Создаст локальную папку (если её нет) и приватный репозиторий GitHub.\n"
+                           "Для существующей папки просто выбери её в меню.")
+                elif action == "create_menu":
+                    p = self._project(name)
+                    if (p / ".git").exists():
+                        await self._repo(name)
+                        if "origin" in (await self._txt(p, "remote")).splitlines():
+                            raise ValueError("origin уже существует; новый репозиторий не нужен")
+                    if not self.REPO.fullmatch("owner/" + name):
+                        raise ValueError("Имя GitHub отличается от папки. Используй .gs create " + shlex.quote(name) + " repo-name")
+                    out = ("➕ <b>Создать репозиторий: " + html.escape(name) + "</b>\n"
+                           "Выбери видимость. Исходники не отправляются автоматически.")
+                    rows = [[self._cb("🔒 Private", name, "create_confirm", True),
+                             self._cb("🌐 Public", name, "create_confirm", False)],
+                            [self._cb("⬅ Назад", name, "status")]]
+                elif action == "create_confirm":
+                    private = bool(extra[0])
+                    out = "Создать " + ("приватный" if private else "публичный") + " репозиторий <b>" + html.escape(name) + "</b> в аккаунте подключённого PAT?"
+                    rows = [[self._cb("✅ Создать", name, "create_do", private),
+                             self._cb("Отмена", name, "status")]]
+                elif action == "create_do":
+                    out = html.escape(await self._create(name, name, bool(extra[0])))
+                    rows = self._buttons(name)
+                elif action == "init":
+                    p = self._project(name)
+                    if (p / ".git").exists() or (p / ".git").is_symlink():
+                        raise ValueError("Git уже инициализирован")
+                    await self._git(p, "init", "-b", "main")
+                    out, rows = await self._dashboard(name), self._buttons(name)
+                elif action == "status":
+                    out, rows = await self._dashboard(name), self._buttons(name)
                 else:
-                    out = await self._dashboard(name)
+                    p = await self._repo(name)
+                    rows = self._buttons(name)
+                    if action in ("push_confirm", "commit_confirm"):
+                        if action == "push_confirm":
+                            origin = await self._origin(p)
+                            out = "📤 Отправить коммиты в <code>" + html.escape(origin) + "</code>?"
+                            target = "push"
+                        else:
+                            status = await self._txt(p, "status", "--short")
+                            out = ("📝 Создать коммит с сообщением <code>Update</code>?\n"
+                                   "<pre>" + html.escape(self._redact(status)[:1500] or "Нет изменений") + "</pre>"
+                                   "\nСвой текст: <code>.gs commit " + html.escape(shlex.quote(name)) + " MESSAGE</code>")
+                            target = "commit"
+                        rows = [[self._cb("✅ Подтвердить", name, target),
+                                 self._cb("Отмена", name, "status")]]
+                    elif action == "push":
+                        out = html.escape(await self._push(p))
+                    elif action == "pull":
+                        out = html.escape(await self._pull(p))
+                    elif action == "commit":
+                        out = html.escape(await self._commit(p, "Update"))
+                    elif action == "ide":
+                        out = "Открыть проект: <code>.ide open " + html.escape(name) + "</code>"
+                    elif action == "diff":
+                        out = "<pre>" + html.escape(self._redact(await self._txt(p, "diff", "--stat", "HEAD", check=False))[:1800] or "Нет изменений") + "</pre>"
+                    elif action == "branches":
+                        out = "<pre>" + html.escape(self._redact(await self._txt(p, "branch", "-a", "--no-color"))[:1800]) + "</pre>"
+                    elif action == "history":
+                        out = "<pre>" + html.escape(self._redact(await self._txt(p, "log", "-10", "--oneline", check=False))[:1800]) + "</pre>"
+                    else:
+                        out = await self._dashboard(name)
         except Exception as exc:
-            out = "❌ " + html.escape(self._redact(str(exc)) if isinstance(exc, ValueError) else type(exc).__name__)
-        await call.edit(out, reply_markup=self._buttons(name))
+            try:
+                error = self._redact(str(exc)) if isinstance(exc, ValueError) else type(exc).__name__
+            except Exception:
+                error = type(exc).__name__
+            out = "❌ " + html.escape(error)
+            try:
+                if name:
+                    rows = self._buttons(name)
+            except Exception:
+                pass
+        await call.edit(out, reply_markup=rows)
 
     @loader.owner
     async def gscmd(self, message):
@@ -438,9 +527,10 @@ class GitSyncMod(loader.Module):
                     if path.exists() or path.is_symlink():
                         path.unlink()
                     out = "✅ Локальный PAT удалён. Для полного отзыва удали его на GitHub."
-                elif action == "list" and len(args) == 1 or not args:
-                    projects = sorted(p for p in self._projects().iterdir() if p.is_dir() and not p.is_symlink() and not p.name.startswith("."))
-                    out = "🐙 <b>GitSync · WebIDE</b>\n" + ("\n".join(("🐙 " if (p / ".git").is_dir() else "📁 ") + html.escape(p.name) for p in projects[:35]) or "Нет проектов")
+                elif (action == "list" and len(args) == 1) or not args:
+                    out, rows = self._menu()
+                    await self.inline.form(text=out, message=message, reply_markup=rows, force_me=True, ttl=600)
+                    return
                 elif action == "clone" and len(args) == 2:
                     url = self._url(args[1])
                     name = args[1].replace("/", "--")
@@ -459,7 +549,19 @@ class GitSyncMod(loader.Module):
                     await self._git(p, "init", "-b", "main")
                     out = "✅ Git инициализирован"
                 elif action == "create" and len(args) in (2, 3):
-                    out = html.escape(await self._create(args[1], args[2] if len(args) == 3 else args[1]))
+                    name = args[1]
+                    repo = args[2] if len(args) == 3 else name
+                    self._url("owner/" + repo)
+                    if not self.REPO.fullmatch("owner/" + name) or name in (".", "..") or name.startswith("."):
+                        raise ValueError("Имя папки: латиница, цифры, -, _, точка")
+                    if not self._token():
+                        raise ValueError("Сначала привяжи GitHub PAT")
+                    dest = self._projects() / name
+                    if not dest.exists() and not dest.is_symlink():
+                        dest.mkdir(mode=0o700)
+                    out = html.escape(await self._create(name, repo))
+                    await self.inline.form(text=out, message=message, reply_markup=self._buttons(name), force_me=True, ttl=600)
+                    return
                 elif action == "remote" and len(args) == 3:
                     p = await self._repo(args[1])
                     if "origin" in (await self._txt(p, "remote")).splitlines():
@@ -504,7 +606,7 @@ class GitSyncMod(loader.Module):
                     await self._git(p, "switch", "-c", branch) if action == "branch" else await self._git(p, "switch", "--no-guess", branch)
                     out = "✅ Ветка: " + html.escape(branch)
                 else:
-                    out = ("🐙 <b>GitSync v1.0</b>\n"
+                    out = ("🐙 <b>GitSync v1.1</b>\n"
                            "<code>.gs list</code> · <code>.gs open NAME</code>\n"
                            "<code>.gs clone owner/repo</code>\n"
                            "<code>.gs token TOKEN</code> — только Избранное\n"
