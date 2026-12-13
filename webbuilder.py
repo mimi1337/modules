@@ -21,7 +21,7 @@ from .. import loader, utils
 class WebBuilderMod(loader.Module):
     """Private WebIDE previews and trusted web application deployments."""
     strings = {"name":"WebBuilder"}
-    VERSION = "1.3.0"
+    VERSION = "1.3.1"
     ROOT = Path("/data/runtime/webbuilder")
     MAX_RUNNING = 3
     STATIC_EXT = {".html",".htm",".css",".js",".mjs",".json",".png",".jpg",".jpeg",".gif",
@@ -33,6 +33,7 @@ class WebBuilderMod(loader.Module):
         self.config=loader.ModuleConfig(
             loader.ConfigValue("projects_dir","/data/runtime/webide/projects","Legacy setting; WebIDE is required"),
             loader.ConfigValue("workspace_dir","","Folder explicitly selected in WebIDE; empty = default projects directory"),
+            loader.ConfigValue("hidden_projects","test\nsh1ro","Excluded project names, one per line. Files are not deleted."),
             loader.ConfigValue("python","/usr/bin/python3","Python executable for separate venv"),
         )
         self._lock=asyncio.Lock()
@@ -103,25 +104,31 @@ class WebBuilderMod(loader.Module):
                    and (f.suffix.lower() in (".html",".htm") or f.name in ("package.json","app.py","main.py"))
                    for f in p.iterdir())
 
+    def _hidden(self):
+        return {n.strip() for n in str(self.config["hidden_projects"]).splitlines() if n.strip()}
+
     def _names(self):
         root=self._root()
+        hidden=self._hidden()
         names=[]
-        if self._direct_site(root):
+        if "." not in hidden and self._direct_site(root):
             names.append(".")
         for p in sorted(root.iterdir(),key=lambda p:p.name.casefold()):
-            if (not p.is_dir() or p.is_symlink() or p.name.startswith(".") or
+            if (p.name in hidden or not p.is_dir() or p.is_symlink() or p.name.startswith(".") or
                     p.name.lower() in self.DENY or len(p.name)>150 or
                     not p.name.isprintable() or "\\" in p.name):
                 continue
             if self._active(self._sites.get(p.name,{})) or self._profiles(p):
                 names.append(p.name)
-        if self._active(self._sites.get(".",{})) and "." not in names:
+        if "." not in hidden and self._active(self._sites.get(".",{})) and "." not in names:
             names.insert(0,".")
         return names
 
     def _project(self,name):
         if not isinstance(name,str) or not name or len(name)>150 or not name.isprintable():
             raise ValueError("Проект не найден")
+        if name in self._hidden():
+            raise ValueError("Проект исключён из WebBuilder")
         root=self._root()
         if name==".":
             return root
@@ -233,7 +240,7 @@ class WebBuilderMod(loader.Module):
         rows.append([self._cb("🔄 Обновить",ctx,"main",page),{"text":"✖ Закрыть","action":"close"}])
         count=sum(self._active(s) for s in self._sites.values())
         rows.insert(-1,[self._cb("📂 Папка IDE",ctx,"workspace")])
-        out="🌐 <b>WebBuilder v1.3</b>\nСайты: {} · {}/{}\nАктивные: {}/{}\nПапка: <code>{}</code>".format(len(names),page+1,pages,count,self.MAX_RUNNING,html.escape(str(self._root())))
+        out="🌐 <b>WebBuilder v1.3.1</b>\nСайты: {} · {}/{}\nАктивные: {}/{}\nПапка: <code>{}</code>".format(len(names),page+1,pages,count,self.MAX_RUNNING,html.escape(str(self._root())))
         if not names:
             out+="\nНет поддерживаемых сайтов. Выбери реальную папку через WebIDE."
         return out,rows
@@ -251,6 +258,8 @@ class WebBuilderMod(loader.Module):
             rows.extend([[self._cb("🚀 "+label,ctx,"confirm",name,kind)] for kind,label in self._profiles(p)])
         if s:
             rows.append([self._cb("📜 Логи",ctx,"logs",name)])
+        if not self._active(s):
+            rows.append([self._cb("🗑 Убрать из списка",ctx,"hide_confirm",name)])
         rows.append([self._cb("🔄 Обновить",ctx,"project",name),self._cb("⬅ Проекты",ctx,"main",0)])
         return out,rows
 
@@ -519,6 +528,22 @@ class WebBuilderMod(loader.Module):
                     out,rows=self._main(ctx,0)
                 elif action=="project":
                     out,rows=self._project_menu(ctx,*args)
+                elif action=="hide_confirm":
+                    name=args[0]
+                    p=self._project(name)
+                    if self._active(self._sites.get(name,{})):raise ValueError("Сначала останови сайт")
+                    out="🗑 Убрать <b>"+html.escape(p.name)+"</b> из списка?\nФайлы на диске останутся без изменений."
+                    rows=[[self._cb("✅ Убрать",ctx,"hide",name)],[self._cb("Отмена",ctx,"project",name)]]
+                elif action=="hide":
+                    name=args[0]
+                    if self._active(self._sites.get(name,{})):raise ValueError("Сначала останови сайт")
+                    if not isinstance(name,str) or not name or len(name)>150 or not name.isprintable() or "/" in name or "\\" in name:
+                        raise ValueError("Некорректное имя проекта")
+                    hidden=self._hidden() | {name}
+                    self.config["hidden_projects"]="\n".join(sorted(hidden))
+                    self._sites.pop(name,None)
+                    self._plans={k:v for k,v in self._plans.items() if v[1]!=name}
+                    out,rows=self._main(ctx,0)
                 elif action=="confirm":
                     name,kind=args
                     p=self._project(name)
