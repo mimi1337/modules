@@ -21,7 +21,7 @@ from .. import loader, utils
 class WebBuilderMod(loader.Module):
     """Private WebIDE previews and trusted web application deployments."""
     strings = {"name":"WebBuilder"}
-    VERSION = "1.0.0"
+    VERSION = "1.1.0"
     ROOT = Path("/data/runtime/webbuilder")
     MAX_RUNNING = 3
     STATIC_EXT = {".html",".htm",".css",".js",".mjs",".json",".png",".jpg",".jpeg",".gif",
@@ -65,12 +65,36 @@ class WebBuilderMod(loader.Module):
                 raise ValueError("Небезопасный каталог WebBuilder")
         return self.ROOT/key
 
+    def _static_root(self,p,folder):
+        if not isinstance(folder,str) or len(folder)>500:
+            raise ValueError("Некорректная папка сайта")
+        rel=Path(folder)
+        if rel.is_absolute() or any(x==".." or x.startswith(".") or x.lower() in self.DENY for x in rel.parts):
+            raise ValueError("Папка сайта должна быть внутри проекта")
+        root=p/rel
+        if any(p.joinpath(*rel.parts[:i]).is_symlink() for i in range(1,len(rel.parts)+1)):
+            raise ValueError("Символические ссылки запрещены")
+        if not root.is_dir() or (root.resolve()!=p.resolve() and p.resolve() not in root.resolve().parents):
+            raise ValueError("Папка сайта не найдена")
+        return root
+
+    def _static_profiles(self,p):
+        found=[]
+        visited=0
+        for base,dirs,files in os.walk(str(p),followlinks=False):
+            root=Path(base)
+            rel=root.relative_to(p)
+            dirs[:]=sorted(n for n in dirs if not n.startswith(".") and n.lower() not in self.DENY
+                           and not (root/n).is_symlink() and len(rel.parts)<5)
+            visited+=1
+            if visited>1500 or len(found)>=24:
+                break
+            if "index.html" in files and not (root/"index.html").is_symlink():
+                found.append(str(rel))
+        return sorted(found,key=lambda x:(x not in (".","dist","build","public"),x))
+
     def _profiles(self,p):
-        rows=[]
-        for folder in ("dist","build","public","."):
-            root=p/folder
-            if not root.is_symlink() and (root/"index.html").is_file() and not (root/"index.html").is_symlink():
-                rows.append(("static:"+folder,"Статический сайт · "+folder))
+        rows=[("static:"+folder,"Статический сайт · "+folder) for folder in self._static_profiles(p)]
         if (p/"package.json").is_file() and not (p/"package.json").is_symlink():
             rows.append(("npm","npm ci + build → dist/build"))
         for name in ("app.py","main.py"):
@@ -107,7 +131,7 @@ class WebBuilderMod(loader.Module):
         if nav: rows.append(nav)
         rows.append([self._cb("🔄 Обновить",ctx,"main",page),{"text":"✖ Закрыть","action":"close"}])
         count=sum(self._active(s) for s in self._sites.values())
-        return "🌐 <b>WebBuilder v1.0</b>\nПроекты: {} · {}/{}\nАктивные: {}/{}\nПриватный preview через WebIDE.".format(len(names),page+1,pages,count,self.MAX_RUNNING),rows
+        return "🌐 <b>WebBuilder v1.1</b>\nПроекты: {} · {}/{}\nАктивные: {}/{}\nПриватный preview через WebIDE.".format(len(names),page+1,pages,count,self.MAX_RUNNING),rows
 
     def _project_menu(self,ctx,name):
         p=self._project(name)
@@ -172,12 +196,12 @@ class WebBuilderMod(loader.Module):
             except asyncio.TimeoutError:reader.cancel()
             s["proc"]=None
 
-    async def _static(self,s,root):
-        if root.is_symlink() or not root.is_dir() or not (root/"index.html").is_file():
-            raise ValueError("Не найден index.html")
+    async def _static(self,s,root,entry="index.html"):
+        if root.is_symlink() or not root.is_dir() or not (root/entry).is_file() or (root/entry).is_symlink():
+            raise ValueError("Не найден HTML-файл")
         root=root.resolve()
         async def handler(request):
-            rel=request.match_info.get("path","") or "index.html"
+            rel=request.match_info.get("path","") or entry
             if rel.endswith("/"):rel+="index.html"
             parts=Path(rel).parts
             if not parts or Path(rel).is_absolute() or any(x in (".","..") or x.startswith(".") or x.lower() in self.DENY for x in parts):
@@ -188,7 +212,7 @@ class WebBuilderMod(loader.Module):
             if root not in f.resolve().parents or not f.is_file():
                 # SPA fallback only for extensionless routes.
                 if Path(rel).suffix:raise web.HTTPNotFound()
-                f=root/"index.html"
+                f=root/entry
             if f.is_symlink() or f.suffix.lower() not in self.STATIC_EXT or f.name.lower() in self.DENY_FILES:
                 raise web.HTTPNotFound()
             if f.stat().st_size>64*1024*1024:
@@ -212,7 +236,7 @@ class WebBuilderMod(loader.Module):
             r=self._runtime(p)
             env=self._env(r,s["port"])
             if kind.startswith("static:"):
-                await self._static(s,p/kind.split(":",1)[1])
+                await self._static(s,self._static_root(p,kind.split(":",1)[1]))
                 return
             if kind=="npm":
                 if not shutil.which("npm"):
@@ -312,6 +336,53 @@ class WebBuilderMod(loader.Module):
         if u.scheme!="https" or not u.hostname or u.username or u.password or u.fragment:
             raise ValueError("Нужен настроенный приватный HTTPS WebIDE")
         return u._replace(path=u.path.rstrip("/")+"/proxy/"+str(s["port"])+"/").geturl()
+
+    async def _ide_preview(self,request):
+        op=request.get("op")
+        name=request.get("name")
+        if not isinstance(name,str):
+            raise ValueError("Выбери проект WebIDE")
+        async with self._lock:
+            p=self._project(name)
+            if op=="preview_list":
+                return {"folders":self._static_profiles(p),"path":str(p)}
+            if op=="preview_stop":
+                s=self._sites.get(name,{})
+                if s.get("kind","").startswith("static:"):
+                    await self._stop(name)
+                else:
+                    raise ValueError("Нет запущенного статического preview")
+                return {"stopped":True}
+            folder=request.get("folder")
+            root=self._static_root(p,folder)
+            entry=request.get("entry","index.html")
+            if not isinstance(entry,str) or Path(entry).name!=entry or not entry.lower().endswith((".html",".htm")):
+                raise ValueError("Выбери HTML-файл")
+            file=root/entry
+            if file.is_symlink() or not file.is_file():
+                raise ValueError("HTML-файл не найден")
+            # Require a live authenticated IDE before starting any server.
+            ide=self.lookup("WebIDE")
+            if not ide or not ide._running():
+                raise ValueError("WebIDE не запущена")
+            kind="static:"+str(root.relative_to(p))
+            s=self._sites.get(name,{})
+            if self._active(s) and s.get("kind")!=kind:
+                if not s.get("kind","").startswith("static:"):
+                    raise ValueError("Сначала останови активное приложение через WebBuilder")
+                await self._stop(name)
+            if not self._active(s):
+                if self._closing or sum(self._active(x) for x in self._sites.values())>=self.MAX_RUNNING:
+                    raise ValueError("Лимит: три сайта")
+                s={"state":"⏳ Подготовка","port":await self._port(),"log":deque(maxlen=128),
+                   "runner":None,"proc":None,"kind":kind}
+                self._sites[name]=s
+                await self._static(s,root,entry=entry)
+            elif not s.get("runner"):
+                raise ValueError("Preview запускается, повтори")
+            from urllib.parse import quote
+            u=urlsplit(self._url(s))
+            return {"url":u._replace(path=u.path+quote(entry,safe="")).geturl()}
 
     def _redact(self,s):
         s=re.sub(r"(?:gh[pousr]_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,}|[0-9]{6,15}:[A-Za-z0-9_-]{30,})","[REDACTED]",s)
