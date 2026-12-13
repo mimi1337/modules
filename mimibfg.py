@@ -6,10 +6,10 @@ import asyncio
 import time
 from collections import OrderedDict
 
-from telethon.errors import FloodWaitError, MessageNotModifiedError
+from telethon.errors import FloodWaitError, MessageNotModifiedError, RPCError
 from .. import loader
 
-__version__ = (2, 1, 1)
+__version__ = (2, 2, 0)
 
 
 @loader.tds
@@ -18,6 +18,7 @@ class MiMiBFGMod(loader.Module):
     strings = {"name": "MiMiBFG"}
     BOT = "@bforgame_bot"
     ALIASES = {"б": "баланс"}
+
     def __init__(self):
         self._owner = None
         self._bot = None
@@ -53,7 +54,7 @@ class MiMiBFGMod(loader.Module):
             raise ValueError("Модуль выгружен")
         self._last = time.monotonic()
 
-    async def _reply(self, origin, text):
+    async def _reply(self, origin, text, entities=None):
         if self._closing:
             return
         # Edit the original command instead of sending a second message.
@@ -68,8 +69,18 @@ class MiMiBFGMod(loader.Module):
                 start, units = index, 0
             units += size
         chunks.append(text[start:])
+        # Preserve the original BFG formatting when it fits in one message.
         try:
-            await origin.edit(chunks[0], parse_mode=None, link_preview=False)
+            if len(chunks) == 1 and entities:
+                try:
+                    await origin.edit(chunks[0], formatting_entities=entities,
+                                      link_preview=False)
+                except RPCError as exc:
+                    if getattr(exc, "code", None) != 400:
+                        raise
+                    await origin.edit(chunks[0], parse_mode=None, link_preview=False)
+            else:
+                await origin.edit(chunks[0], parse_mode=None, link_preview=False)
         except MessageNotModifiedError:
             pass
         # Only responses exceeding the Telegram message limit need extra messages.
@@ -84,10 +95,15 @@ class MiMiBFGMod(loader.Module):
                                              exclusive=True) as conv:
             sent = await conv.send_message(command, parse_mode=None)
             response = await conv.get_response(sent)
-        await self._reply(origin, response.raw_text or "Ответ BFG не содержит текста.")
+        await self._reply(
+            origin, response.raw_text or "Ответ BFG не содержит текста.",
+            entities=response.entities if response.raw_text else None,
+        )
 
     async def _dispatch(self, message, command):
         if self._closing or self._owner is None or not message.out or message.sender_id != self._owner:
+            return
+        if self._bot is not None and message.chat_id == self._bot.id:
             return
         if self._lock.locked():
             return await self._reply(message, "Дождись предыдущего ответа.")
@@ -100,6 +116,7 @@ class MiMiBFGMod(loader.Module):
                 if message.chat_id == bot.id:
                     return
                 command = self.ALIASES.get(command.casefold(), command)
+                await self._reply(message, "⏳ BFG: " + command + "…")
                 await self._send(message, bot, command)
             except FloodWaitError as exc:
                 self._wait_until = time.monotonic() + max(1, exc.seconds)
