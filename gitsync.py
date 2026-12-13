@@ -32,10 +32,10 @@ class GitHubAPIError(ValueError):
 class GitSyncMod(loader.Module):
     """GitHub + WebIDE: clone, commit, push, pull, branches."""
     strings = {"name": "GitSync"}
-    VERSION = "2.1.1"
+    VERSION = "2.2.0"
     ROOT = Path("/data/runtime/gitsync")
-    IDE_MANIFEST = "{\n  \"name\": \"mimi-github-publish\",\n  \"displayName\": \"MiMi GitHub Publish\",\n  \"description\": \"Publish WebIDE projects using local GitSync\",\n  \"version\": \"1.0.0\",\n  \"publisher\": \"mimi\",\n  \"engines\": {\n    \"vscode\": \"^1.74.0\"\n  },\n  \"categories\": [\n    \"Other\"\n  ],\n  \"main\": \"./extension.js\",\n  \"extensionKind\": [\n    \"workspace\"\n  ],\n  \"activationEvents\": [\n    \"onStartupFinished\",\n    \"onCommand:mimi.publish\"\n  ],\n  \"capabilities\": {\n    \"untrustedWorkspaces\": {\n      \"supported\": false\n    }\n  },\n  \"contributes\": {\n    \"commands\": [\n      {\n        \"command\": \"mimi.publish\",\n        \"title\": \"MiMi: Publish to GitHub\",\n        \"icon\": \"$(cloud-upload)\"\n      }\n    ],\n    \"menus\": {\n      \"scm/title\": [\n        {\n          \"command\": \"mimi.publish\",\n          \"group\": \"navigation\"\n        }\n      ]\n    }\n  }\n}"
-    IDE_JS = "const vscode = require('vscode');\nconst net = require('net');\nconst path = require('path');\nconst SOCKET = '/data/runtime/gitsync/ide.sock';\nlet busy = false;\nfunction rpc(data) {\n  return new Promise((resolve, reject) => {\n    const conn = net.createConnection(SOCKET);\n    let buffer = '', settled = false;\n    const finish = (error, value) => {\n      if (settled) return;\n      settled = true;\n      conn.destroy();\n      error ? reject(error) : resolve(value);\n    };\n    conn.setEncoding('utf8');\n    conn.setTimeout(600000);\n    conn.on('connect', () => conn.write(JSON.stringify(data) + '\\n'));\n    conn.on('data', chunk => {\n      buffer += chunk;\n      if (buffer.length > 65536) return finish(new Error('GitSync response too large'));\n      const end = buffer.indexOf('\\n');\n      if (end < 0) return;\n      try {\n        const result = JSON.parse(buffer.slice(0, end));\n        if (!result.ok) return finish(new Error(result.error || 'GitSync error'));\n        finish(null, result.data);\n      } catch (e) { finish(e); }\n    });\n    conn.on('timeout', () => finish(new Error('GitSync timeout; check status before retrying')));\n    conn.on('error', () => finish(new Error('GitSync bridge unavailable. Update GitSync in Hikka.')));\n    conn.on('end', () => finish(new Error('GitSync disconnected; check repository before retrying')));\n  });\n}\nasync function project() {\n  const info = await rpc({op:'list'});\n  const root = info.root;\n  const folders = vscode.workspace.workspaceFolders || [];\n  const containing = file => {\n    if (!file) return null;\n    const relative = path.relative(root, file);\n    if (!relative || relative === '..' || relative.startsWith('../') || path.isAbsolute(relative)) return null;\n    const first = relative.split(path.sep)[0];\n    return info.projects.includes(first) ? first : null;\n  };\n  const wholeRoot = folders.some(f => path.resolve(f.uri.fsPath) === path.resolve(root));\n  const eligible = wholeRoot ? info.projects : [...new Set(folders.map(f => containing(f.uri.fsPath)).filter(Boolean))];\n  if (!eligible.length) throw new Error('Open a project folder inside WebIDE/projects first.');\n  if (eligible.length === 1) return eligible[0];\n  const picked = await vscode.window.showQuickPick(eligible, {placeHolder:'Project to publish'});\n  return picked;\n}\nfunction activate(context) {\n  const output = vscode.window.createOutputChannel('MiMi GitSync');\n  const item = vscode.window.createStatusBarItem('mimi.publish', vscode.StatusBarAlignment.Left, 95);\n  item.name = 'MiMi GitHub Publish';\n  item.text = '$(cloud-upload) Publish to GitHub';\n  item.tooltip = 'Save, scan, commit and push the selected WebIDE project';\n  item.command = 'mimi.publish';\n  item.show();\n  context.subscriptions.push(output,item,vscode.commands.registerCommand('mimi.publish', async () => {\n    if (busy) return vscode.window.showWarningMessage('Publication already running.');\n    if (!vscode.workspace.isTrusted) return vscode.window.showWarningMessage('Trust your own workspace before publishing.');\n    busy = true;\n    try {\n      const name = await project();\n      if (!name) return;\n      const state = await rpc({op:'inspect',name});\n      let repo = state.repo;\n      if (!repo) {\n        repo = await vscode.window.showInputBox({title:'GitHub repository',prompt:'Existing repository: owner/repo or https://github.com/owner/repo',ignoreFocusOut:true});\n        if (!repo) return;\n      }\n      const target = await rpc({op:'target',name,repo});\n      const destination = target.repo + ' / ' + target.branch;\n      const answer = await vscode.window.showWarningMessage(\n        'Publish '+name+' → '+destination+' ('+(target.private?'PRIVATE':'PUBLIC')+')?',\n        {modal:true,detail:'Save files, scan for common secrets, commit and push. No force push. Review code before publishing.'},'Publish');\n      if (answer !== 'Publish') return;\n      if (!await vscode.workspace.saveAll(false)) throw new Error('Some files could not be saved.');\n      item.text = '$(sync~spin) Publishing...';\n      const result = await vscode.window.withProgress({location:vscode.ProgressLocation.Notification,title:'MiMi: publishing '+name,cancellable:false},()=>rpc({\n        op:'publish',name,repo:target.repo,id:target.id,private:target.private,branch:target.branch\n      }));\n      output.appendLine(result.message);\n      const action = await vscode.window.showInformationMessage('Published to '+destination,'Open GitHub','Show output');\n      if (action==='Open GitHub') await vscode.env.openExternal(vscode.Uri.parse('https://github.com/'+target.repo));\n      if (action==='Show output') output.show(true);\n    } catch (e) {\n      output.appendLine(String(e.message || e));\n      const action = await vscode.window.showErrorMessage('MiMi: '+String(e.message || e).slice(0,400),'Show output');\n      if (action==='Show output') output.show(true);\n    } finally {\n      item.text = '$(cloud-upload) Publish to GitHub';\n      busy = false;\n    }\n  }));\n}\nmodule.exports={activate};\n"
+    IDE_MANIFEST = "{\n  \"name\": \"mimi-github-publish\",\n  \"displayName\": \"MiMi GitHub Publish & Release\",\n  \"description\": \"Publish WebIDE projects using local GitSync\",\n  \"version\": \"1.1.0\",\n  \"publisher\": \"mimi\",\n  \"engines\": {\n    \"vscode\": \"^1.74.0\"\n  },\n  \"categories\": [\n    \"Other\"\n  ],\n  \"main\": \"./extension.js\",\n  \"extensionKind\": [\n    \"workspace\"\n  ],\n  \"activationEvents\": [\n    \"onStartupFinished\",\n    \"onCommand:mimi.publish\",\n    \"onCommand:mimi.release\"\n  ],\n  \"capabilities\": {\n    \"untrustedWorkspaces\": {\n      \"supported\": false\n    }\n  },\n  \"contributes\": {\n    \"commands\": [\n      {\n        \"command\": \"mimi.publish\",\n        \"title\": \"MiMi: Publish to GitHub\",\n        \"icon\": \"$(cloud-upload)\"\n      },\n      {\n        \"command\": \"mimi.release\",\n        \"title\": \"MiMi: Create GitHub Release\",\n        \"icon\": \"$(package)\"\n      }\n    ],\n    \"menus\": {\n      \"scm/title\": [\n        {\n          \"command\": \"mimi.publish\",\n          \"group\": \"navigation\"\n        },\n        {\n          \"command\": \"mimi.release\",\n          \"group\": \"navigation@2\"\n        }\n      ]\n    }\n  }\n}"
+    IDE_JS = "const vscode = require('vscode');\nconst net = require('net');\nconst path = require('path');\nconst SOCKET = '/data/runtime/gitsync/ide.sock';\nlet busy = false;\nfunction rpc(data) {\n  return new Promise((resolve, reject) => {\n    const conn = net.createConnection(SOCKET);\n    let buffer = '', settled = false;\n    const finish = (error, value) => {\n      if (settled) return;\n      settled = true;\n      conn.destroy();\n      error ? reject(error) : resolve(value);\n    };\n    conn.setEncoding('utf8');\n    conn.setTimeout(600000);\n    conn.on('connect', () => conn.write(JSON.stringify(data) + '\\n'));\n    conn.on('data', chunk => {\n      buffer += chunk;\n      if (buffer.length > 65536) return finish(new Error('GitSync response too large'));\n      const end = buffer.indexOf('\\n');\n      if (end < 0) return;\n      try {\n        const result = JSON.parse(buffer.slice(0, end));\n        if (!result.ok) return finish(new Error(result.error || 'GitSync error'));\n        finish(null, result.data);\n      } catch (e) { finish(e); }\n    });\n    conn.on('timeout', () => finish(new Error('GitSync timeout; check status before retrying')));\n    conn.on('error', () => finish(new Error('GitSync bridge unavailable. Update GitSync in Hikka.')));\n    conn.on('end', () => finish(new Error('GitSync disconnected; check repository before retrying')));\n  });\n}\nasync function project() {\n  const info = await rpc({op:'list'});\n  const root = info.root;\n  const folders = vscode.workspace.workspaceFolders || [];\n  const containing = file => {\n    if (!file) return null;\n    const relative = path.relative(root, file);\n    if (!relative || relative === '..' || relative.startsWith('../') || path.isAbsolute(relative)) return null;\n    const first = relative.split(path.sep)[0];\n    return info.projects.includes(first) ? first : null;\n  };\n  const wholeRoot = folders.some(f => path.resolve(f.uri.fsPath) === path.resolve(root));\n  const eligible = wholeRoot ? info.projects : [...new Set(folders.map(f => containing(f.uri.fsPath)).filter(Boolean))];\n  if (!eligible.length) throw new Error('Open a project folder inside WebIDE/projects first.');\n  if (eligible.length === 1) return eligible[0];\n  const picked = await vscode.window.showQuickPick(eligible, {placeHolder:'Project to publish'});\n  return picked;\n}\nfunction activate(context) {\n  const output = vscode.window.createOutputChannel('MiMi GitSync');\n  const item = vscode.window.createStatusBarItem('mimi.publish', vscode.StatusBarAlignment.Left, 95);\n  item.name = 'MiMi GitHub Publish';\n  item.text = '$(cloud-upload) Publish to GitHub';\n  item.tooltip = 'Save, scan, commit and push the selected WebIDE project';\n  item.command = 'mimi.publish';\n  item.show();\n  const releaseItem = vscode.window.createStatusBarItem('mimi.release', vscode.StatusBarAlignment.Left, 94);\n  releaseItem.name = 'MiMi GitHub Release';\n  releaseItem.text = '$(package) GitHub Release';\n  releaseItem.command = 'mimi.release';\n  releaseItem.show();\n  context.subscriptions.push(releaseItem, vscode.commands.registerCommand('mimi.release', async () => {\n    if (busy) return vscode.window.showWarningMessage('Another GitHub operation is running.');\n    if (!vscode.workspace.isTrusted) return vscode.window.showWarningMessage('Trust your own workspace first.');\n    busy = true;\n    try {\n      const name = await project();\n      if (!name) return;\n      if (!await vscode.workspace.saveAll(false)) throw new Error('Some files could not be saved.');\n      const target = await rpc({op:'release_target',name});\n      const tag = await vscode.window.showInputBox({title:'Release tag (new)',prompt:'Example: v1.0.0',ignoreFocusOut:true,validateInput:v=>/^[A-Za-z0-9][A-Za-z0-9._-]{0,79}$/.test(v)?undefined:'Use a new tag such as v1.0.0'});\n      if (!tag) return;\n      const title = await vscode.window.showInputBox({title:'Release title',value:tag,ignoreFocusOut:true});\n      if (title === undefined) return;\n      const notesMode = await vscode.window.showQuickPick(['Generate changelog automatically','Write notes manually'],{placeHolder:'Release notes'});\n      if (!notesMode) return;\n      const auto = notesMode.startsWith('Generate');\n      const notes = auto ? '' : await vscode.window.showInputBox({title:'Release notes',prompt:'Optional description',ignoreFocusOut:true});\n      if (notes === undefined) return;\n      const mode = await vscode.window.showQuickPick(['Stable release','Pre-release','Draft only'],{placeHolder:'Release type'});\n      if (!mode) return;\n      const pick = await vscode.window.showQuickPick(['Select EXE / ZIP / other build artifacts','No assets'],{placeHolder:'Attach files?'});\n      if (!pick) return;\n      let assets = [];\n      if (pick.startsWith('Select')) {\n        const files = await vscode.window.showOpenDialog({defaultUri:vscode.Uri.file(target.path),canSelectMany:true,canSelectFiles:true,canSelectFolders:false,filters:{'Build artifacts':['exe','zip','msi','apk','tar','gz','whl','deb','AppImage','dmg','7z','rar']}});\n        if (!files || !files.length) return;\n        assets = files.map(f=>path.relative(target.path,f.fsPath));\n      }\n      const plan = await rpc({op:'release_plan',name,tag,assets});\n      const summary = plan.assets.map(a=>a.name+' ('+(a.size/1048576).toFixed(2)+' MiB)').join('\\n');\n      const yes = await vscode.window.showWarningMessage(\n        'Create '+mode+' '+target.repo+' @ '+tag+' ('+(target.private?'PRIVATE':'PUBLIC')+')?',\n        {modal:true,detail:'Commit: '+target.sha.slice(0,12)+'\\n'+(summary||'No assets')+'\\nVerify files contain no credentials. GitSync cannot fully scan binary archives.'},'Create release');\n      if (yes !== 'Create release') return;\n      releaseItem.text='$(sync~spin) Creating release...';\n      const result=await vscode.window.withProgress({location:vscode.ProgressLocation.Notification,title:'MiMi: creating GitHub release',cancellable:false},()=>rpc({\n        op:'release_create',name,tag,title:title||tag,notes,auto,mode,assets,plan:plan.nonce,\n        repo:target.repo,id:target.id,private:target.private,sha:target.sha\n      }));\n      output.appendLine(result.message);\n      const action=await vscode.window.showInformationMessage(result.message,'Open GitHub');\n      if(action==='Open GitHub') await vscode.env.openExternal(vscode.Uri.parse(result.url));\n    } catch(e) {\n      output.appendLine(String(e.message||e));\n      const action=await vscode.window.showErrorMessage('MiMi Release: '+String(e.message||e).slice(0,500),'Show output');\n      if(action==='Show output') output.show(true);\n    } finally {\n      releaseItem.text='$(package) GitHub Release';\n      busy=false;\n    }\n  }));\n  context.subscriptions.push(output,item,vscode.commands.registerCommand('mimi.publish', async () => {\n    if (busy) return vscode.window.showWarningMessage('Publication already running.');\n    if (!vscode.workspace.isTrusted) return vscode.window.showWarningMessage('Trust your own workspace before publishing.');\n    busy = true;\n    try {\n      const name = await project();\n      if (!name) return;\n      const state = await rpc({op:'inspect',name});\n      let repo = state.repo;\n      if (!repo) {\n        repo = await vscode.window.showInputBox({title:'GitHub repository',prompt:'Existing repository: owner/repo or https://github.com/owner/repo',ignoreFocusOut:true});\n        if (!repo) return;\n      }\n      const target = await rpc({op:'target',name,repo});\n      const destination = target.repo + ' / ' + target.branch;\n      const answer = await vscode.window.showWarningMessage(\n        'Publish '+name+' → '+destination+' ('+(target.private?'PRIVATE':'PUBLIC')+')?',\n        {modal:true,detail:'Save files, scan for common secrets, commit and push. No force push. Review code before publishing.'},'Publish');\n      if (answer !== 'Publish') return;\n      if (!await vscode.workspace.saveAll(false)) throw new Error('Some files could not be saved.');\n      item.text = '$(sync~spin) Publishing...';\n      const result = await vscode.window.withProgress({location:vscode.ProgressLocation.Notification,title:'MiMi: publishing '+name,cancellable:false},()=>rpc({\n        op:'publish',name,repo:target.repo,id:target.id,private:target.private,branch:target.branch\n      }));\n      output.appendLine(result.message);\n      const action = await vscode.window.showInformationMessage('Published to '+destination,'Open GitHub','Show output');\n      if (action==='Open GitHub') await vscode.env.openExternal(vscode.Uri.parse('https://github.com/'+target.repo));\n      if (action==='Show output') output.show(true);\n    } catch (e) {\n      output.appendLine(String(e.message || e));\n      const action = await vscode.window.showErrorMessage('MiMi: '+String(e.message || e).slice(0,400),'Show output');\n      if (action==='Show output') output.show(true);\n    } finally {\n      item.text = '$(cloud-upload) Publish to GitHub';\n      busy = false;\n    }\n  }));\n}\nmodule.exports={activate};\n"
     LIMIT = 2 * 1024 * 1024
     REPO = re.compile(r"[A-Za-z0-9][A-Za-z0-9-]{0,38}/[A-Za-z0-9_.-]{1,100}\Z")
     SECRET = re.compile(
@@ -63,6 +63,7 @@ class GitSyncMod(loader.Module):
         self._ide_install_lock = asyncio.Lock()
         self._ide_status = "Не установлен"
         self._ide_socket_inode = None
+        self._release_plans = {}
 
     async def client_ready(self):
         self._owner = int((await self._client.get_me()).id)
@@ -181,6 +182,8 @@ class GitSyncMod(loader.Module):
                            and not p.name.startswith(".") and p.name.isprintable()
                            and len(p.name) <= 150 and "\\" not in p.name)
             return {"root": str(root), "projects": names[:300]}
+        if op in ("release_target", "release_plan", "release_create"):
+            return await self._release_rpc(request)
         if op not in ("inspect", "target", "publish"):
             raise ValueError("Unsupported operation")
         name = request.get("name")
@@ -215,6 +218,153 @@ class GitSyncMod(loader.Module):
                              (str(exc) if isinstance(exc, ValueError) else type(exc).__name__))
         return {"message": commit + "\n" + pushed}
 
+    async def _release_target(self, name):
+        p, repo, branch = await self._ide_inspect(name)
+        if not repo:
+            raise ValueError("Сначала Publish to GitHub: origin не привязан")
+        p, _, target = await self._ide_target(name, repo)
+        if await self._txt(p, "status", "--porcelain", "--untracked-files=no"):
+            raise ValueError("Сначала отправь изменения через Publish to GitHub")
+        sha = await self._txt(p, "rev-parse", "HEAD")
+        remote = await self._api("GET", "/repos/" + target["repo"] + "/commits/" + quote(branch, safe=""))
+        if remote.get("sha") != sha:
+            raise ValueError("Локальный HEAD отличается от GitHub. Сначала Publish to GitHub / Pull.")
+        return p, dict(target, sha=sha, path=str(p.resolve()))
+
+    async def _release_tag(self, repo, tag):
+        if not isinstance(tag, str) or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]{0,79}", tag):
+            raise ValueError("Тег: например v1.0.0")
+        if ".." in tag or tag.endswith((".", ".lock")):
+            raise ValueError("Некорректный тег")
+        # This UI creates new releases, not updates to existing releases.
+        for endpoint in ("/releases/tags/", "/git/ref/tags/"):
+            try:
+                await self._api("GET", "/repos/" + repo + endpoint + quote(tag, safe=""))
+            except GitHubAPIError as exc:
+                if exc.status != 404:
+                    raise
+            else:
+                raise ValueError("Тег или релиз уже существует. Выбери новый тег.")
+
+    def _release_files(self, project, paths):
+        if not isinstance(paths, list) or len(paths) > 10:
+            raise ValueError("Максимум 10 файлов")
+        assets = []
+        names = set()
+        total = 0
+        allowed = (".exe", ".zip", ".msi", ".apk", ".tar", ".gz", ".whl", ".deb", ".appimage", ".dmg", ".7z", ".rar")
+        for raw in paths:
+            if not isinstance(raw, str) or len(raw) > 500:
+                raise ValueError("Некорректный путь файла")
+            relative = Path(raw)
+            if relative.is_absolute() or not relative.parts or ".." in relative.parts:
+                raise ValueError("Файл должен находиться в проекте")
+            if any(part.startswith(".") or part.lower() in ("venv", "node_modules", "__pycache__") for part in relative.parts):
+                raise ValueError("Скрытые файлы и окружения не загружаются")
+            p = project / relative
+            if any((project.joinpath(*relative.parts[:i])).is_symlink() for i in range(1, len(relative.parts)+1)):
+                raise ValueError("Символические ссылки запрещены")
+            if not p.is_file() or project.resolve() not in p.resolve().parents or not p.name.lower().endswith(allowed):
+                raise ValueError("Выбери готовый артефакт внутри проекта")
+            if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]{0,149}", p.name) or p.name in names:
+                raise ValueError("Имя файла: латиница, цифры, ._-; без дубликатов")
+            st = p.stat()
+            total += st.st_size
+            if not 0 < st.st_size <= 100*1024*1024 or total > 300*1024*1024:
+                raise ValueError("Лимит 100 МиБ на файл, 300 МиБ суммарно")
+            # Check archive names without extracting arbitrary archives.
+            if p.suffix.lower() == ".zip":
+                with zipfile.ZipFile(str(p)) as z:
+                    for item in z.infolist():
+                        if self._blocked(item.filename.rstrip("/")) or item.flag_bits & 1:
+                            raise ValueError("ZIP содержит потенциально секретный или зашифрованный файл")
+            names.add(p.name)
+            assets.append({"path": str(relative), "name": p.name, "size": st.st_size,
+                           "mtime": st.st_mtime_ns, "inode": st.st_ino})
+        return assets
+
+    async def _release_upload(self, project, repo, rid, asset):
+        # Fixed official uploads endpoint; never follow a redirect carrying PAT.
+        url = "https://uploads.github.com/repos/" + repo + "/releases/" + str(rid) + "/assets"
+        path = project / asset["path"]
+        headers = {"Authorization": "Bearer " + self._token(), "Accept": "application/vnd.github+json",
+                   "X-GitHub-Api-Version": "2022-11-28", "Content-Type": "application/octet-stream",
+                   "Content-Length": str(asset["size"])}
+        fd = os.open(str(path), os.O_RDONLY | os.O_NOFOLLOW)
+        with os.fdopen(fd, "rb") as stream:
+            st = os.fstat(stream.fileno())
+            if not stat.S_ISREG(st.st_mode) or (st.st_size, st.st_mtime_ns, st.st_ino) != (asset["size"], asset["mtime"], asset["inode"]):
+                raise ValueError("Артефакт изменился после подтверждения: " + asset["name"])
+            async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=100)) as session:
+                async with session.post(url, params={"name": asset["name"]}, data=stream,
+                                        headers=headers, allow_redirects=False) as response:
+                    if response.status != 201:
+                        raise ValueError("Upload " + asset["name"] + ": HTTP " + str(response.status))
+                    result = await response.json()
+                    if result.get("state") != "uploaded" or result.get("size") != asset["size"]:
+                        raise ValueError("GitHub не подтвердил полную загрузку: " + asset["name"])
+
+    async def _release_rpc(self, request):
+        name = request.get("name")
+        if not isinstance(name, str):
+            raise ValueError("Укажи проект")
+        p, target = await self._release_target(name)
+        op = request.get("op")
+        if op == "release_target":
+            return target
+        tag = request.get("tag")
+        await self._release_tag(target["repo"], tag)
+        assets = self._release_files(p, request.get("assets", []))
+        now = time.monotonic()
+        self._release_plans = {k:v for k,v in self._release_plans.items() if v[0] > now}
+        if op == "release_plan":
+            if len(self._release_plans) >= 20:
+                raise ValueError("Слишком много незавершённых подтверждений")
+            nonce = secrets.token_urlsafe(18)
+            fingerprint = hashlib.sha256(self._token().encode()).digest()
+            self._release_plans[nonce] = (now+300, name, tag, target, assets, fingerprint)
+            return {"nonce": nonce, "assets": [{"name": a["name"], "size": a["size"]} for a in assets]}
+        nonce = request.get("plan")
+        if not isinstance(nonce, str):
+            raise ValueError("Подтверди создание релиза")
+        plan = self._release_plans.pop(nonce, None)
+        if not plan or plan[1:] != (name, tag, target, assets, hashlib.sha256(self._token().encode()).digest()):
+            raise ValueError("Подтверждение истекло или проект/файлы изменились")
+        if any(request.get(k) != target[k] for k in ("repo", "id", "private", "sha")):
+            raise ValueError("Цель релиза изменилась")
+        title, notes, mode = request.get("title"), request.get("notes"), request.get("mode")
+        if not isinstance(title, str) or not 1 <= len(title) <= 150 or not isinstance(notes, str) or len(notes) > 2000:
+            raise ValueError("Заголовок до 150, описание до 2000 символов")
+        if mode not in ("Stable release", "Pre-release", "Draft only") or not isinstance(request.get("auto"), bool):
+            raise ValueError("Некорректный тип релиза")
+        self._scan(title.encode("utf-8"), "release title")
+        self._scan(notes.encode("utf-8"), "release notes")
+        repo = target["repo"]
+        release = await self._api("POST", "/repos/" + repo + "/releases", {
+            "tag_name": tag, "target_commitish": target["sha"], "name": title,
+            "body": notes, "generate_release_notes": request["auto"],
+            "draft": True, "prerelease": mode == "Pre-release"})
+        rid = release.get("id")
+        if not isinstance(rid, int) or release.get("draft") is not True:
+            raise ValueError("GitHub не подтвердил создание черновика")
+        url = "https://github.com/" + repo + "/releases"
+        try:
+            for asset in assets:
+                await self._release_upload(p, repo, rid, asset)
+            if mode != "Draft only":
+                _, latest = await self._release_target(name)
+                if latest != target:
+                    raise ValueError("Репозиторий изменился во время загрузки")
+                result = await self._api("PATCH", "/repos/" + repo + "/releases/" + str(rid), {"draft": False})
+                if result.get("draft") is not False:
+                    raise ValueError("Публикация не подтверждена")
+                url = "https://github.com/" + repo + "/releases/tag/" + quote(tag, safe="")
+        except Exception as exc:
+            raise ValueError("Релиз создан как черновик; проверь " + url + ". " +
+                             (str(exc) if isinstance(exc, ValueError) else type(exc).__name__))
+        return {"message": ("Draft created: " if mode == "Draft only" else "Release published: ") + repo + " @ " + tag +
+                " · assets: " + str(len(assets)), "url": url}
+
     async def _ide_auto_install(self):
         try:
             await self._ide_install()
@@ -231,12 +381,12 @@ class GitSyncMod(loader.Module):
             if not exe or not (ide / "extensions").is_dir() or not (ide / "user-data").is_dir():
                 raise ValueError("Сначала запусти WebIDE")
             marker = root / "ide-extension-version"
-            if not force and marker.is_file() and not marker.is_symlink() and marker.read_text() == "1.0.0" and (ide / "extensions" / "mimi.mimi-github-publish-1.0.0").is_dir():
+            if not force and marker.is_file() and not marker.is_symlink() and marker.read_text() == "1.1.0" and (ide / "extensions" / "mimi.mimi-github-publish-1.1.0").is_dir():
                 self._ide_status = "Установлен"
                 return
             self._ide_status = "Установка"
             manifest = '''<?xml version="1.0" encoding="utf-8"?>
-<PackageManifest Version="2.0.0" xmlns="http://schemas.microsoft.com/developer/vsx-schema/2011" xmlns:d="http://schemas.microsoft.com/developer/vsx-schema-design/2011"><Metadata><Identity Language="en-US" Id="mimi-github-publish" Version="1.0.0" Publisher="mimi"/><DisplayName>MiMi GitHub Publish</DisplayName><Description xml:space="preserve">Publish WebIDE projects</Description><Categories>Other</Categories><Properties><Property Id="Microsoft.VisualStudio.Code.Engine" Value="^1.74.0"/><Property Id="Microsoft.VisualStudio.Code.ExtensionKind" Value="workspace"/></Properties></Metadata><Installation><InstallationTarget Id="Microsoft.VisualStudio.Code"/></Installation><Assets><Asset Type="Microsoft.VisualStudio.Code.Manifest" Path="extension/package.json" Addressable="true"/></Assets></PackageManifest>'''
+<PackageManifest Version="2.0.0" xmlns="http://schemas.microsoft.com/developer/vsx-schema/2011" xmlns:d="http://schemas.microsoft.com/developer/vsx-schema-design/2011"><Metadata><Identity Language="en-US" Id="mimi-github-publish" Version="1.1.0" Publisher="mimi"/><DisplayName>MiMi GitHub Publish</DisplayName><Description xml:space="preserve">Publish WebIDE projects</Description><Categories>Other</Categories><Properties><Property Id="Microsoft.VisualStudio.Code.Engine" Value="^1.74.0"/><Property Id="Microsoft.VisualStudio.Code.ExtensionKind" Value="workspace"/></Properties></Metadata><Installation><InstallationTarget Id="Microsoft.VisualStudio.Code"/></Installation><Assets><Asset Type="Microsoft.VisualStudio.Code.Manifest" Path="extension/package.json" Addressable="true"/></Assets></PackageManifest>'''
             content_types = '''<?xml version="1.0" encoding="utf-8"?>
 <Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Default Extension="json" ContentType="application/json"/><Default Extension="js" ContentType="application/javascript"/><Default Extension="vsixmanifest" ContentType="text/xml"/></Types>'''
             with tempfile.TemporaryDirectory(dir=str(root)) as td:
@@ -261,7 +411,7 @@ class GitSyncMod(loader.Module):
                     raise
                 if proc.returncode != 0:
                     raise ValueError("code-server install exit " + str(proc.returncode))
-            self._write(marker, "1.0.0")
+            self._write(marker, "1.1.0")
             self._ide_status = "Установлен; перезагрузи окно IDE"
 
     def _root(self):
@@ -792,7 +942,7 @@ class GitSyncMod(loader.Module):
                 [self._input_button("✉ Email автора", "", "author_email", "Git author email (лучше noreply)")],
                 [self._cb("🔑 Проверить GitHub", "", "auth_check"),
                  self._cb("🔒 Подключение PAT", "", "auth_help")],
-                [self._cb("💻 Установить кнопку WebIDE", "", "ide_install")],
+                [self._cb("💻 Установить Publish / Release", "", "ide_install")],
                 [self._cb("🚪 Отключить GitHub", "", "logout_confirm")],
                 [self._cb("⬅ Назад", "", "menu")]]
         return ("⚙️ <b>GitSync · Настройки</b>\n"
@@ -958,7 +1108,7 @@ class GitSyncMod(loader.Module):
                      self._input_button("📥 Clone", "", "clone", "owner/repo или HTTPS URL")])
         rows.append([self._cb("⚙ Настройки", "", "settings"), self._cb("🔄 Обновить", "", "menu", page)])
         rows.append([{"text": "✖ Закрыть", "action": "close"}])
-        return ("🐙 <b>GitSync v2.1.1</b>\n" +
+        return ("🐙 <b>GitSync v2.2.0</b>\n" +
                 ("🟢 PAT настроен" if self._token() else "⚪ PAT не настроен") +
                 "\nПроекты WebIDE: {} · {}/{}\n".format(len(projects), page+1, pages) +
                 ("Скрыто недоступных GitHub-репозиториев: {} (404)\n".format(hidden) if hidden else "") +
