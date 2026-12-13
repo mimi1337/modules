@@ -32,16 +32,16 @@ function rpc(data) {
     conn.on('end', () => finish(new Error('GitSync disconnected; check repository before retrying')));
   });
 }
-async function project() {
-  const info = await rpc({op:'list'});
+async function project(info) {
+  info = info || await rpc({op:'list'});
   const root = info.root;
   const folders = vscode.workspace.workspaceFolders || [];
   const containing = file => {
     if (!file) return null;
     const relative = path.relative(root, file);
-    if (!relative || relative === '..' || relative.startsWith('../') || path.isAbsolute(relative)) return null;
+    if (relative === '..' || relative.startsWith('../') || path.isAbsolute(relative)) return null;
     const first = relative.split(path.sep)[0];
-    return info.projects.includes(first) ? first : null;
+    return info.projects.includes(first) ? first : info.projects.includes('.') ? '.' : null;
   };
   const wholeRoot = folders.some(f => path.resolve(f.uri.fsPath) === path.resolve(root));
   const eligible = wholeRoot ? info.projects : [...new Set(folders.map(f => containing(f.uri.fsPath)).filter(Boolean))];
@@ -58,6 +58,25 @@ function activate(context) {
   item.tooltip = 'Save, scan, commit and push the selected WebIDE project';
   item.command = 'mimi.publish';
   item.show();
+  const folderItem = vscode.window.createStatusBarItem('mimi.webFolder', vscode.StatusBarAlignment.Left, 97);
+  folderItem.text = '$(folder-opened) Website Folder';
+  folderItem.tooltip = 'Select the actual IDE folder to display in Telegram WebBuilder';
+  folderItem.command = 'mimi.webFolder';
+  folderItem.show();
+  context.subscriptions.push(folderItem, vscode.commands.registerCommand('mimi.webFolder', async () => {
+    if (!vscode.workspace.isTrusted) return vscode.window.showWarningMessage('Trust your own workspace first.');
+    try {
+      const current = vscode.workspace.workspaceFolders?.[0]?.uri;
+      const picked = await vscode.window.showOpenDialog({defaultUri:current,canSelectFiles:false,canSelectFolders:true,canSelectMany:false,openLabel:'Use folder in WebBuilder'});
+      if (!picked?.length) return;
+      const root = picked[0].fsPath;
+      const yes = await vscode.window.showWarningMessage('Use this folder for private WebBuilder hosting?', {modal:true,detail:root+'\nChoose only your own website files. Existing files will not be moved or deleted.'},'Use folder');
+      if (yes !== 'Use folder') return;
+      if (!await vscode.workspace.saveAll(false)) throw new Error('Could not save files.');
+      const result = await rpc({op:'web_set_root',root});
+      vscode.window.showInformationMessage('WebBuilder folder: '+result.root+'. Refresh .web in Telegram.');
+    } catch(e) { vscode.window.showErrorMessage('MiMi Website Folder: '+String(e.message||e).slice(0,350)); }
+  }));
   const previewItem = vscode.window.createStatusBarItem('mimi.preview', vscode.StatusBarAlignment.Left, 96);
   previewItem.name = 'MiMi Website Preview';
   previewItem.text = '$(globe) Preview Website';
@@ -71,28 +90,28 @@ function activate(context) {
     previewBusy = true;
     try {
       if (!await vscode.workspace.saveAll(false)) throw new Error('Could not save all files.');
-      const info = await rpc({op:'list'});
+      const info = await rpc({op:'web_list'});
       const active = uri && uri.fsPath ? uri : vscode.window.activeTextEditor?.document.uri;
       let name, folder, entry = 'index.html';
       if (active && /\.html?$/i.test(active.fsPath)) {
         const rel = path.relative(info.root,active.fsPath);
         const parts = rel.split(path.sep);
-        if (parts.length >= 2 && info.projects.includes(parts[0]) && !path.isAbsolute(rel)) {
-          name = parts.shift();
-          entry = parts.pop();
-          folder = parts.join('/') || '.';
+        if (rel && rel!=='..' && !rel.startsWith('../') && !path.isAbsolute(rel)) {
+          if (parts.length >= 2 && info.projects.includes(parts[0])) name = parts.shift();
+          else if (info.projects.includes('.')) name = '.';
+          if (name) { entry = parts.pop(); folder = parts.join('/') || '.'; }
         }
       }
       if (!name) {
-        name = await project();
+        name = await project(info);
         if (!name) return;
-        const data = await rpc({op:'preview_list',name});
+        const data = await rpc({op:'preview_list',name,root:info.root});
         if (!data.folders.length) throw new Error('No index.html found. Open your HTML file first.');
         folder = data.folders.length===1 ? data.folders[0] : await vscode.window.showQuickPick(data.folders,{placeHolder:'Choose website folder'});
         if (folder===undefined) return;
       }
       previewItem.text='$(sync~spin) Opening preview...';
-      const result=await rpc({op:'preview_start',name,folder,entry});
+      const result=await rpc({op:'preview_start',name,folder,entry,root:info.root});
       const url=vscode.Uri.parse(result.url);
       if(url.scheme!=='https') throw new Error('Private HTTPS WebIDE is required.');
       if(!await vscode.env.openExternal(url)) throw new Error('Could not open browser tab.');
@@ -104,9 +123,10 @@ function activate(context) {
     }
   }),vscode.commands.registerCommand('mimi.previewStop',async()=>{
     try{
-      const name=await project();
+      const info=await rpc({op:'web_list'});
+      const name=await project(info);
       if(!name)return;
-      await rpc({op:'preview_stop',name});
+      await rpc({op:'preview_stop',name,root:info.root});
       vscode.window.showInformationMessage('Website preview stopped.');
     }catch(e){vscode.window.showErrorMessage('MiMi Preview: '+String(e.message||e).slice(0,350));}
   }));
