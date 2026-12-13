@@ -58,6 +58,62 @@ function activate(context) {
   item.tooltip = 'Save, scan, commit and push the selected WebIDE project';
   item.command = 'mimi.publish';
   item.show();
+  const releaseItem = vscode.window.createStatusBarItem('mimi.release', vscode.StatusBarAlignment.Left, 94);
+  releaseItem.name = 'MiMi GitHub Release';
+  releaseItem.text = '$(package) GitHub Release';
+  releaseItem.command = 'mimi.release';
+  releaseItem.show();
+  context.subscriptions.push(releaseItem, vscode.commands.registerCommand('mimi.release', async () => {
+    if (busy) return vscode.window.showWarningMessage('Another GitHub operation is running.');
+    if (!vscode.workspace.isTrusted) return vscode.window.showWarningMessage('Trust your own workspace first.');
+    busy = true;
+    try {
+      const name = await project();
+      if (!name) return;
+      if (!await vscode.workspace.saveAll(false)) throw new Error('Some files could not be saved.');
+      const target = await rpc({op:'release_target',name});
+      const tag = await vscode.window.showInputBox({title:'Release tag (new)',prompt:'Example: v1.0.0',ignoreFocusOut:true,validateInput:v=>/^[A-Za-z0-9][A-Za-z0-9._-]{0,79}$/.test(v)?undefined:'Use a new tag such as v1.0.0'});
+      if (!tag) return;
+      const title = await vscode.window.showInputBox({title:'Release title',value:tag,ignoreFocusOut:true});
+      if (title === undefined) return;
+      const notesMode = await vscode.window.showQuickPick(['Generate changelog automatically','Write notes manually'],{placeHolder:'Release notes'});
+      if (!notesMode) return;
+      const auto = notesMode.startsWith('Generate');
+      const notes = auto ? '' : await vscode.window.showInputBox({title:'Release notes',prompt:'Optional description',ignoreFocusOut:true});
+      if (notes === undefined) return;
+      const mode = await vscode.window.showQuickPick(['Stable release','Pre-release','Draft only'],{placeHolder:'Release type'});
+      if (!mode) return;
+      const pick = await vscode.window.showQuickPick(['Select EXE / ZIP / other build artifacts','No assets'],{placeHolder:'Attach files?'});
+      if (!pick) return;
+      let assets = [];
+      if (pick.startsWith('Select')) {
+        const files = await vscode.window.showOpenDialog({defaultUri:vscode.Uri.file(target.path),canSelectMany:true,canSelectFiles:true,canSelectFolders:false,filters:{'Build artifacts':['exe','zip','msi','apk','tar','gz','whl','deb','AppImage','dmg','7z','rar']}});
+        if (!files || !files.length) return;
+        assets = files.map(f=>path.relative(target.path,f.fsPath));
+      }
+      const plan = await rpc({op:'release_plan',name,tag,assets});
+      const summary = plan.assets.map(a=>a.name+' ('+(a.size/1048576).toFixed(2)+' MiB)').join('\n');
+      const yes = await vscode.window.showWarningMessage(
+        'Create '+mode+' '+target.repo+' @ '+tag+' ('+(target.private?'PRIVATE':'PUBLIC')+')?',
+        {modal:true,detail:'Commit: '+target.sha.slice(0,12)+'\n'+(summary||'No assets')+'\nVerify files contain no credentials. GitSync cannot fully scan binary archives.'},'Create release');
+      if (yes !== 'Create release') return;
+      releaseItem.text='$(sync~spin) Creating release...';
+      const result=await vscode.window.withProgress({location:vscode.ProgressLocation.Notification,title:'MiMi: creating GitHub release',cancellable:false},()=>rpc({
+        op:'release_create',name,tag,title:title||tag,notes,auto,mode,assets,plan:plan.nonce,
+        repo:target.repo,id:target.id,private:target.private,sha:target.sha
+      }));
+      output.appendLine(result.message);
+      const action=await vscode.window.showInformationMessage(result.message,'Open GitHub');
+      if(action==='Open GitHub') await vscode.env.openExternal(vscode.Uri.parse(result.url));
+    } catch(e) {
+      output.appendLine(String(e.message||e));
+      const action=await vscode.window.showErrorMessage('MiMi Release: '+String(e.message||e).slice(0,500),'Show output');
+      if(action==='Show output') output.show(true);
+    } finally {
+      releaseItem.text='$(package) GitHub Release';
+      busy=false;
+    }
+  }));
   context.subscriptions.push(output,item,vscode.commands.registerCommand('mimi.publish', async () => {
     if (busy) return vscode.window.showWarningMessage('Publication already running.');
     if (!vscode.workspace.isTrusted) return vscode.window.showWarningMessage('Trust your own workspace before publishing.');
