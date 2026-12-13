@@ -195,7 +195,7 @@ class GitSyncMod(loader.Module):
     async def _repo(self, name):
         p = self._project(name)
         if not (p / ".git").is_dir() or (p / ".git").is_symlink():
-            raise ValueError("Это не Git-репозиторий. .gs init " + shlex.quote(name))
+            raise ValueError("Это не Git-репозиторий. Выбери проект и нажми Git init.")
         top = await self._txt(p, "rev-parse", "--show-toplevel")
         if Path(top).resolve() != p.resolve():
             raise ValueError("Не совпадает корень Git")
