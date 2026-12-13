@@ -19,7 +19,7 @@ from .. import loader, utils
 class CloudCompilerMod(loader.Module):
     """Build trusted WebIDE projects from an inline panel."""
     strings = {"name": "CloudCompiler"}
-    VERSION = "1.0.0"
+    VERSION = "1.1.0"
     ROOT = Path("/data/runtime/cloudcompiler")
     LIMIT = 100 * 1024 * 1024
     TOOLS = ("gcc", "g++", "cmake", "make", "ninja", "cargo", "rustc", "go",
@@ -36,6 +36,7 @@ class CloudCompilerMod(loader.Module):
         self._task = None
         self._log = deque(maxlen=128)
         self._plans = {}
+        self._clone_plans = {}
         self._artifacts = []
         self._result = "Нет сборок"
         self._closing = False
@@ -142,6 +143,87 @@ class CloudCompilerMod(loader.Module):
     def _cb(self, title, ctx, action, *args):
         return {"text": title, "callback": self._panel, "args": (ctx, action) + args}
 
+    def _sync(self):
+        gs = self.lookup("GitSync")
+        if not gs or not all(hasattr(gs, k) for k in ("_api", "_clone_repo", "_origin", "_projects", "_lock", "_token")):
+            raise ValueError("Установи GitSync и подключи GitHub PAT")
+        if not gs._token():
+            raise ValueError("Подключи GitHub PAT через GitSync")
+        if gs._projects().resolve() != self._root():
+            raise ValueError("CloudCompiler и GitSync должны использовать одну папку projects_dir")
+        return gs
+
+    async def _github_menu(self, ctx, page=1):
+        gs = self._sync()
+        page = max(1, int(page))
+        async with gs._lock:
+            batch = await gs._api("GET", "/user/repos?sort=updated&direction=desc&per_page=8&page=" + str(page))
+        if not isinstance(batch, list):
+            raise ValueError("Некорректный ответ GitHub")
+        rows = []
+        for repo in batch:
+            full = repo.get("full_name", "")
+            if not isinstance(full, str) or not gs.REPO.fullmatch(full):
+                continue
+            rows.append([self._cb(("🔒 " if repo.get("private") else "🐙 ") + full[:52],
+                                  ctx, "github_project", full, page)])
+        nav = []
+        if page > 1:
+            nav.append(self._cb("◀", ctx, "github", page-1))
+        if len(batch) == 8:
+            nav.append(self._cb("▶", ctx, "github", page+1))
+        if nav:
+            rows.append(nav)
+        rows += [[self._cb("📁 Локальные проекты", ctx, "main", 0)],
+                 [self._cb("⚙ Последняя сборка", ctx, "status"), self._cb("🧰 Инструменты", ctx, "tools")],
+                 [self._cb("🔄 Обновить", ctx, "github", page), {"text":"✖ Закрыть","action":"close"}]]
+        return ("⚙ <b>CloudCompiler v1.1 · GitHub</b>\nСтраница: {}\n".format(page)
+                + ("Выбери репозиторий." if batch else "Нет репозиториев на этой странице.")
+                + "\nИмена приватных репозиториев видны в этом чате."), rows
+
+    async def _github_project(self, ctx, repo, page):
+        gs = self._sync()
+        gs._url(repo)
+        async with gs._lock:
+            data = await gs._api("GET", "/repos/" + repo)
+            if data.get("full_name", "").casefold() != repo.casefold() or not isinstance(data.get("id"), int):
+                raise ValueError("GitHub не подтвердил репозиторий")
+            repo = data["full_name"]
+            # Match by actual origin, not by a similarly named folder.
+            names = self._names()
+            preferred = repo.replace("/", "--")
+            if preferred in names:
+                names.remove(preferred)
+                names.insert(0, preferred)
+            matches = []
+            for name in names:
+                p = self._project(name)
+                if not (p / ".git").is_dir() or (p / ".git").is_symlink():
+                    continue
+                try:
+                    origin = await gs._origin(p)
+                except (ValueError, OSError):
+                    continue
+                if origin.casefold() == gs._url(repo).casefold():
+                    matches.append(name)
+            rows = []
+            for name in matches[:8]:
+                rows.append([self._cb("🔨 Локальная копия: " + name[:35], ctx, "project", name, 0)])
+            if not matches:
+                if (self._root() / preferred).exists() or (self._root() / preferred).is_symlink():
+                    raise ValueError("Папка для клонирования занята другим проектом")
+                now = time.monotonic()
+                self._clone_plans = {k:v for k,v in self._clone_plans.items() if v[0] > now}
+                if len(self._clone_plans) >= 30:
+                    raise ValueError("Слишком много подтверждений")
+                nonce = secrets.token_urlsafe(12)
+                self._clone_plans[nonce] = (now+120, ctx, repo, data["id"], hashlib.sha256(gs._token().encode()).digest())
+                rows.append([self._cb("📥 Клонировать в WebIDE", ctx, "github_clone", nonce)])
+            rows.append([self._cb("⬅ GitHub", ctx, "github", page)])
+            out = "🐙 <b>" + html.escape(repo) + "</b>\n" + ("🔒 Private" if data.get("private") else "🌐 Public")
+            out += "\n" + ("Выбери локальную копию. Она может отличаться от GitHub; обнови через GitSync при необходимости." if matches else "Клонирование создаст локальную копию. Сборка выполняется только после отдельного подтверждения.")
+            return out, rows
+
     def _main(self, ctx, page=0):
         names = self._names()
         pages = max(1, (len(names) + 7)//8)
@@ -154,9 +236,10 @@ class CloudCompilerMod(loader.Module):
             nav.append(self._cb("▶", ctx, "main", page+1))
         if nav:
             rows.append(nav)
-        rows += [[self._cb("⚙ Последняя сборка", ctx, "status"), self._cb("🧰 Инструменты", ctx, "tools")],
+        rows += [[self._cb("☁ Репозитории GitHub", ctx, "github", 1)],
+                 [self._cb("⚙ Последняя сборка", ctx, "status"), self._cb("🧰 Инструменты", ctx, "tools")],
                  [self._cb("🔄 Обновить", ctx, "main", page), {"text":"✖ Закрыть","action":"close"}]]
-        return "⚙ <b>CloudCompiler v1.0</b>\nПроекты: {} · {}/{}\n{}".format(len(names), page+1, pages, html.escape(self._result)), rows
+        return "⚙ <b>CloudCompiler v1.1</b>\nПроекты: {} · {}/{}\n{}".format(len(names), page+1, pages, html.escape(self._result)), rows
 
     def _project_menu(self, ctx, name, page=0):
         choices = self._plans_for(self._project(name))
@@ -287,7 +370,30 @@ class CloudCompilerMod(loader.Module):
         rows=[[self._cb("⬅ Проекты",ctx,"main",0)]]
         try:
             async with self._lock:
-                if action=="main":
+                if action=="github":
+                    rows=[[self._cb("🔄 Повторить",ctx,"github",args[0])],[self._cb("📁 Локальные проекты",ctx,"main",0)]]
+                    out,rows=await self._github_menu(ctx,*args)
+                elif action=="github_project":
+                    rows=[[self._cb("⬅ GitHub",ctx,"github",args[1])],[self._cb("📁 Локальные проекты",ctx,"main",0)]]
+                    out,rows=await self._github_project(ctx,*args)
+                elif action=="github_clone":
+                    plan=self._clone_plans.pop(args[0],None)
+                    if not plan or plan[0]<time.monotonic() or plan[1]!=ctx:
+                        raise ValueError("Подтверждение истекло")
+                    _,_,repo,rid,fingerprint=plan
+                    gs=self._sync()
+                    async with gs._lock:
+                        if hashlib.sha256(gs._token().encode()).digest()!=fingerprint:
+                            raise ValueError("PAT изменился")
+                        data=await gs._api("GET","/repos/"+repo)
+                        if data.get("id")!=rid or data.get("full_name")!=repo:
+                            raise ValueError("Репозиторий изменился")
+                        if shutil.disk_usage(str(self._runtime())).free<1024**3:
+                            raise ValueError("Недостаточно места на /data")
+                        await call.edit("📥 Клонирую "+html.escape(repo)+"…",reply_markup=[])
+                        name=await gs._clone_repo(repo)
+                    out,rows=self._project_menu(ctx,name,0)
+                elif action=="main":
                     out,rows=self._main(ctx,*args)
                 elif action=="project":
                     out,rows=self._project_menu(ctx,*args)
@@ -386,7 +492,11 @@ class CloudCompilerMod(loader.Module):
             return
         try:
             ctx=(message.chat_id,utils.get_topic(message))
-            out,rows=self._main(ctx)
+            try:
+                out,rows=await self._github_menu(ctx)
+            except Exception as exc:
+                out,rows=self._main(ctx)
+                out+="\nGitHub: "+html.escape(self._redact(str(exc)) if isinstance(exc,ValueError) else type(exc).__name__)
             await self.inline.form(text=out,message=message,reply_markup=rows,force_me=True,ttl=3600)
         except Exception as exc:
             await utils.answer(message,"❌ CloudCompiler: "+html.escape(str(exc) if isinstance(exc,ValueError) else type(exc).__name__))
