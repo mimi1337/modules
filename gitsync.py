@@ -11,7 +11,7 @@ import shutil
 import signal
 import tempfile
 from pathlib import Path
-from urllib.parse import urlsplit
+from urllib.parse import urlsplit, quote
 
 import aiohttp
 from .. import loader, utils
@@ -21,7 +21,7 @@ from .. import loader, utils
 class GitSyncMod(loader.Module):
     """GitHub + WebIDE: clone, commit, push, pull, branches."""
     strings = {"name": "GitSync"}
-    VERSION = "1.1.0"
+    VERSION = "1.2.0"
     ROOT = Path("/data/runtime/gitsync")
     LIMIT = 2 * 1024 * 1024
     REPO = re.compile(r"[A-Za-z0-9][A-Za-z0-9-]{0,38}/[A-Za-z0-9_.-]{1,100}\Z")
@@ -369,6 +369,135 @@ class GitSyncMod(loader.Module):
                 + "\n" + ("🔗 origin подключён" if "origin" in remotes else "⚪ origin не настроен")
                 + "\n<pre>" + html.escape(self._redact(status)[:1800]) + "</pre>")
 
+    async def _clone_repo(self, repo):
+        url = self._url(repo)
+        name = repo.replace("/", "--")
+        root = self._projects()
+        dest = root / name
+        if dest.exists() or dest.is_symlink():
+            raise ValueError("Папка уже существует: " + name)
+        await self._git(root, "clone", "--no-recurse-submodules", "--", url, str(dest),
+                        network=True, timeout=240)
+        await self._origin(await self._repo(name))
+        return name
+
+    async def _remote_list(self, page=1, query=""):
+        page = max(1, min(int(page), 100))
+        query = str(query).strip()[:100]
+        if query:
+            # Bounded search among repositories accessible to this PAT.
+            found = []
+            scanned = 0
+            truncated = False
+            for n in range(1, 6):
+                batch = await self._api("GET", "/user/repos?sort=updated&direction=desc&per_page=100&page=" + str(n))
+                scanned += len(batch)
+                found.extend(r for r in batch if query.casefold() in str(r.get("full_name", "")).casefold())
+                if len(batch) < 100:
+                    break
+                if n == 5:
+                    truncated = True
+            total = max(1, (len(found)+7)//8)
+            page = min(page, total)
+            batch = found[(page-1)*8:page*8]
+            more = page < total
+            suffix = "\nПроверено: {} · найдено: {}".format(scanned, len(found))
+            if truncated:
+                suffix += " (поиск ограничен последними 500 репозиториями)"
+        else:
+            batch = await self._api("GET", "/user/repos?sort=updated&direction=desc&per_page=8&page=" + str(page))
+            more = len(batch) == 8 and page < 100
+            suffix = ""
+        rows = []
+        for r in batch:
+            full = str(r.get("full_name", ""))
+            if self.REPO.fullmatch(full):
+                rows.append([self._cb(("🔒 " if r.get("private") else "🌐 ") + full[:52],
+                                      full, "remote_detail")])
+        nav = []
+        if page > 1:
+            nav.append(self._cb("◀", "", "remote_list", page-1, query))
+        if more:
+            nav.append(self._cb("▶", "", "remote_list", page+1, query))
+        if nav:
+            rows.append(nav)
+        rows.append([self._cb("🔄 Обновить", "", "remote_list", page, query),
+                     self._cb("⬅ Проекты", "", "menu")])
+        out = "🐙 <b>Репозитории GitHub</b>\nСтраница: " + str(page) + suffix
+        if query:
+            out += "\nПоиск: " + html.escape(self._redact(query))
+        if not batch:
+            out += "\nНет результатов."
+        out += "\nПоиск: <code>.gs search НАЗВАНИЕ</code>\nИмена приватных репозиториев видны участникам этого чата."
+        return out, rows
+
+    def _remote_buttons(self, repo):
+        return [[self._cb("📥 Clone", repo, "clone_confirm"),
+                 {"text": "🌐 GitHub", "url": self._url(repo)[:-4]}],
+                [self._cb("🐛 Issues", repo, "remote_issues"), self._cb("🔀 Pull Requests", repo, "remote_pulls")],
+                [self._cb("📦 Releases", repo, "remote_releases"), self._cb("⚙ Actions", repo, "remote_actions")],
+                [self._cb("🔄 Обновить", repo, "remote_detail"), self._cb("⬅ GitHub", "", "remote_list", 1, "")]]
+
+    async def _remote_detail(self, repo):
+        self._url(repo)
+        data = await self._api("GET", "/repos/" + repo)
+        desc = self._redact(str(data.get("description") or ""))[:400]
+        return ("🐙 <b>" + html.escape(repo) + "</b>\n"
+                + ("🔒 Private" if data.get("private") else "🌐 Public")
+                + "\n🌿 " + html.escape(str(data.get("default_branch") or "—"))
+                + "\n⭐ {} · Forks {} · Open issues/PR {}".format(data.get("stargazers_count", 0),
+                    data.get("forks_count", 0), data.get("open_issues_count", 0))
+                + "\n" + html.escape(desc))
+
+    async def _remote_info(self, repo, kind):
+        self._url(repo)
+        endpoints = {"issues": "/issues?state=open&per_page=10",
+                     "pulls": "/pulls?state=open&per_page=10",
+                     "releases": "/releases?per_page=10",
+                     "actions": "/actions/runs?per_page=10"}
+        data = await self._api("GET", "/repos/" + repo + endpoints[kind])
+        if kind == "actions":
+            data = data.get("workflow_runs", [])
+        elif kind == "issues":
+            data = [x for x in data if "pull_request" not in x]
+        lines = []
+        for item in data[:10]:
+            if kind in ("issues", "pulls"):
+                line = "#{} {}".format(item.get("number"), item.get("title", ""))
+            elif kind == "releases":
+                line = "{} · {}{}".format(item.get("tag_name", ""), item.get("name") or "",
+                         " [draft]" if item.get("draft") else " [pre]" if item.get("prerelease") else "")
+            else:
+                line = "{} #{} · {}".format(item.get("name") or "Workflow", item.get("run_number", ""),
+                                             item.get("conclusion") or item.get("status") or "")
+            lines.append(html.escape(self._redact(line)[:160]))
+        return ("🐙 <b>" + html.escape(repo) + " · " + kind + "</b>\n"
+                + ("\n".join(lines) if lines else "Нет записей на первой странице.")
+                + "\nПоследние до 10 записей.")
+
+    async def _switch_branch(self, p, branch, create=False):
+        if branch.startswith("-") or not re.fullmatch(r"[A-Za-z0-9_./-]{1,100}", branch):
+            raise ValueError("Некорректное имя ветки")
+        await self._git(p, "check-ref-format", "--branch", branch)
+        if await self._txt(p, "status", "--porcelain"):
+            raise ValueError("Рабочая папка не чистая. Сохрани изменения перед переключением.")
+        if create:
+            await self._git(p, "switch", "-c", branch)
+        else:
+            await self._git(p, "switch", "--no-guess", branch)
+        return "✅ Ветка: " + branch
+
+    async def _branch_menu(self, name, p):
+        branches = (await self._txt(p, "for-each-ref", "--format=%(refname:short)", "refs/heads")).splitlines()
+        current = await self._branch(p)
+        rows = [[self._cb(("✅ " if b == current else "🌿 ") + b[:45], name, "switch_confirm", b)]
+                for b in branches[:20] if re.fullmatch(r"[A-Za-z0-9_./-]{1,100}", b) and not b.startswith("-")]
+        rows.append([self._cb("⬅ Назад", name, "status")])
+        out = "🌿 <b>Локальные ветки</b>\nНовая: <code>.gs branch " + html.escape(shlex.quote(name)) + " feature</code>"
+        if len(branches) > 20:
+            out += "\nПоказаны первые 20 веток."
+        return out, rows
+
     def _cb(self, text, name, action, *extra):
         return {"text": text, "callback": self._panel, "args": (name, action, *extra)}
 
@@ -382,6 +511,7 @@ class GitSyncMod(loader.Module):
                 [self._cb("📝 Commit", name, "commit_confirm"), self._cb("🔍 Diff stat", name, "diff")],
                 [self._cb("🌿 Ветки", name, "branches"), self._cb("📜 История", name, "history")],
                 [self._cb("➕ Создать репозиторий", name, "create_menu"), self._cb("💻 WebIDE", name, "ide")],
+                [self._cb("☁ GitHub", name, "project_remote"), self._cb("📡 Fetch", name, "fetch")],
                 [back, self._cb("🔄 Обновить", name, "status")]]
 
     def _menu(self, page=0):
@@ -399,9 +529,10 @@ class GitSyncMod(loader.Module):
             nav.append(self._cb("▶", "", "menu", page+1))
         if nav:
             rows.append(nav)
+        rows.append([self._cb("☁ Репозитории GitHub", "", "remote_list", 1, "")])
         rows.append([self._cb("➕ Новый репозиторий", "", "new_help"),
                      self._cb("🔄 Обновить", "", "menu", page)])
-        return ("🐙 <b>GitSync v1.1</b>\n" +
+        return ("🐙 <b>GitSync v1.2</b>\n" +
                 ("🟢 PAT настроен" if self._token() else "⚪ PAT не настроен") +
                 "\nПроекты WebIDE: {} · {}/{}\n".format(len(projects), page+1, pages) +
                 ("Выбери проект." if projects else "Создай папку в IDE или используй .gs create NAME."), rows)
@@ -416,6 +547,26 @@ class GitSyncMod(loader.Module):
             async with self._lock:
                 if action == "menu":
                     out, rows = self._menu(extra[0] if extra else 0)
+                elif action == "remote_list":
+                    out, rows = await self._remote_list(extra[0] if extra else 1, extra[1] if len(extra)>1 else "")
+                elif action == "remote_detail":
+                    out, rows = await self._remote_detail(name), self._remote_buttons(name)
+                elif action == "project_remote":
+                    p = await self._repo(name)
+                    url = await self._origin(p)
+                    repo = urlsplit(url).path[1:-4]
+                    out, rows = await self._remote_detail(repo), self._remote_buttons(repo)
+                elif action in ("remote_issues", "remote_pulls", "remote_releases", "remote_actions"):
+                    out = await self._remote_info(name, action[7:])
+                    rows = self._remote_buttons(name)
+                elif action == "clone_confirm":
+                    self._url(name)
+                    out = "Клонировать <b>" + html.escape(name) + "</b> в WebIDE?"
+                    rows = [[self._cb("✅ Clone", name, "clone_do"), self._cb("Отмена", name, "remote_detail")]]
+                elif action == "clone_do":
+                    local = await self._clone_repo(name)
+                    out = "✅ Клонирован: <code>" + html.escape(local) + "</code>\n<code>.ide open " + html.escape(local) + "</code>"
+                    rows = self._buttons(local)
                 elif action == "new_help":
                     out = ("➕ <b>Новый репозиторий</b>\n"
                            "<code>.gs create myproject</code>\n"
@@ -477,7 +628,17 @@ class GitSyncMod(loader.Module):
                     elif action == "diff":
                         out = "<pre>" + html.escape(self._redact(await self._txt(p, "diff", "--stat", "HEAD", check=False))[:1800] or "Нет изменений") + "</pre>"
                     elif action == "branches":
-                        out = "<pre>" + html.escape(self._redact(await self._txt(p, "branch", "-a", "--no-color"))[:1800]) + "</pre>"
+                        out, rows = await self._branch_menu(name, p)
+                    elif action == "switch_confirm":
+                        branch = str(extra[0])
+                        out = "Переключиться на <b>" + html.escape(branch) + "</b>?"
+                        rows = [[self._cb("✅ Switch", name, "switch_do", branch), self._cb("Отмена", name, "branches")]]
+                    elif action == "switch_do":
+                        out = html.escape(await self._switch_branch(p, str(extra[0])))
+                    elif action == "fetch":
+                        await self._origin(p)
+                        await self._git(p, "fetch", "--no-tags", "--prune", "origin", network=True, timeout=180)
+                        out = "✅ Fetch выполнен\n" + await self._dashboard(name)
                     elif action == "history":
                         out = "<pre>" + html.escape(self._redact(await self._txt(p, "log", "-10", "--oneline", check=False))[:1800]) + "</pre>"
                     else:
@@ -530,6 +691,15 @@ class GitSyncMod(loader.Module):
                 elif (action == "list" and len(args) == 1) or not args:
                     out, rows = self._menu()
                     await self.inline.form(text=out, message=message, reply_markup=rows, force_me=True, ttl=600)
+                    return
+                elif action in ("repos", "search") and (action == "search" and len(args) >= 2 or action == "repos" and len(args) == 1):
+                    out, rows = await self._remote_list(1, " ".join(args[1:]))
+                    await self.inline.form(text=out, message=message, reply_markup=rows, force_me=True, ttl=600)
+                    return
+                elif action in ("repo", "issues", "pulls", "releases", "actions") and len(args) == 2:
+                    repo = args[1]
+                    out = await self._remote_detail(repo) if action == "repo" else await self._remote_info(repo, action)
+                    await self.inline.form(text=out, message=message, reply_markup=self._remote_buttons(repo), force_me=True, ttl=600)
                     return
                 elif action == "clone" and len(args) == 2:
                     url = self._url(args[1])
@@ -606,9 +776,11 @@ class GitSyncMod(loader.Module):
                     await self._git(p, "switch", "-c", branch) if action == "branch" else await self._git(p, "switch", "--no-guess", branch)
                     out = "✅ Ветка: " + html.escape(branch)
                 else:
-                    out = ("🐙 <b>GitSync v1.1</b>\n"
+                    out = ("🐙 <b>GitSync v1.2</b>\n"
                            "<code>.gs list</code> · <code>.gs open NAME</code>\n"
                            "<code>.gs clone owner/repo</code>\n"
+                           "<code>.gs repos</code> · <code>.gs search NAME</code>\n"
+                           "<code>.gs repo owner/repo</code> — Issues, PR, Releases, Actions\n"
                            "<code>.gs token TOKEN</code> — только Избранное\n"
                            "<code>.gs logout</code>\n"
                            "<code>.gs init NAME</code>\n"
