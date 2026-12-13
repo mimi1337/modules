@@ -24,7 +24,7 @@ from .. import loader, utils
 class GitSyncMod(loader.Module):
     """GitHub + WebIDE: clone, commit, push, pull, branches."""
     strings = {"name": "GitSync"}
-    VERSION = "2.0.0"
+    VERSION = "2.0.1"
     ROOT = Path("/data/runtime/gitsync")
     LIMIT = 2 * 1024 * 1024
     REPO = re.compile(r"[A-Za-z0-9][A-Za-z0-9-]{0,38}/[A-Za-z0-9_.-]{1,100}\Z")
@@ -346,7 +346,19 @@ class GitSyncMod(loader.Module):
                 if method == "DELETE" and response.status == 204:
                     return None
                 if response.status not in (200, 201):
-                    raise ValueError("GitHub API HTTP " + str(response.status))
+                    # Never include Authorization, query values or untrusted response bodies.
+                    route = endpoint.split("?", 1)[0]
+                    msg = "GitHub API HTTP {} — {} {}".format(response.status, method, route)
+                    if response.status == 404:
+                        msg += "\nРепозиторий не найден или PAT не имеет доступа. Проверь Resource owner, Repository access и разрешения."
+                    elif response.status == 401:
+                        msg += "\nPAT недействителен или истёк."
+                    elif response.status == 403:
+                        msg += "\nНедостаточно прав, ограничение организации или лимит API."
+                    required = response.headers.get("X-Accepted-GitHub-Permissions", "")
+                    if required and re.fullmatch(r"[A-Za-z0-9_=,; \-]{1,300}", required):
+                        msg += "\nНеобходимые разрешения API: " + required
+                    raise ValueError(msg)
                 return await response.json()
 
     async def _create(self, name, repo_name, private=True):
@@ -439,6 +451,7 @@ class GitSyncMod(loader.Module):
         if not batch:
             out += "\nНет результатов."
         rows.insert(0, [self._input_button("🔎 Поиск", "", "search", "Название репозитория"), self._input_button("📥 Clone URL", "", "clone", "owner/repo")])
+        rows.insert(1, [self._input_button("📂 Открыть owner/repo", "", "remote_open", "owner/repo")])
         out += "\nИмена приватных репозиториев видны участникам этого чата."
         return out, rows
 
@@ -590,6 +603,10 @@ class GitSyncMod(loader.Module):
             async with self._lock:
                 if action == "search":
                     out, rows = await self._remote_list(1, value[:100])
+                elif action == "remote_open":
+                    self._url(value)
+                    rows = self._remote_buttons(value)
+                    out = await self._remote_detail(value)
                 elif action == "clone":
                     repo = value
                     if repo.startswith("https://"):
@@ -659,6 +676,7 @@ class GitSyncMod(loader.Module):
                 [self._cb("➕ Создать репозиторий", name, "create_menu"), self._cb("💻 Путь проекта", name, "ide")],
                 [self._input_button("🔗 Подключить origin", name, "origin", "owner/repo")],
                 [self._cb("☁ GitHub", name, "project_remote"), self._cb("📡 Fetch", name, "fetch")],
+                [self._cb("🗑 Удалить с GitHub", name, "project_delete")],
                 [back, self._cb("🔄 Обновить", name, "status")]]
 
     def _menu(self, page=0):
@@ -681,7 +699,7 @@ class GitSyncMod(loader.Module):
                      self._input_button("📥 Clone", "", "clone", "owner/repo или HTTPS URL")])
         rows.append([self._cb("⚙ Настройки", "", "settings"), self._cb("🔄 Обновить", "", "menu", page)])
         rows.append([{"text": "✖ Закрыть", "action": "close"}])
-        return ("🐙 <b>GitSync v2.0</b>\n" +
+        return ("🐙 <b>GitSync v2.0.1</b>\n" +
                 ("🟢 PAT настроен" if self._token() else "⚪ PAT не настроен") +
                 "\nПроекты WebIDE: {} · {}/{}\n".format(len(projects), page+1, pages) +
                 ("Выбери проект." if projects else "Создай репозиторий кнопкой ниже."), rows)
@@ -699,9 +717,17 @@ class GitSyncMod(loader.Module):
                 elif action == "remote_list":
                     out, rows = await self._remote_list(extra[0] if extra else 1, extra[1] if len(extra)>1 else "")
                 elif action == "remote_detail":
-                    out, rows = await self._remote_detail(name), self._remote_buttons(name)
+                    rows = self._remote_buttons(name)
+                    out = await self._remote_detail(name)
                 elif action == "delete_begin":
+                    rows = self._remote_buttons(name)
                     out, rows = await self._delete_begin(name)
+                elif action == "project_delete":
+                    p = await self._repo(name)
+                    rows = self._buttons(name)
+                    url = await self._origin(p)
+                    repo = urlsplit(url).path[1:-4]
+                    out, rows = await self._delete_begin(repo)
                 elif action == "delete_confirm":
                     nonce = str(extra[0])
                     item = self._delete_check(name, nonce, 1)
@@ -717,6 +743,7 @@ class GitSyncMod(loader.Module):
                         self._delete_pending.pop(nonce, None)
                     out, rows = "Удаление отменено.", self._remote_buttons(name)
                 elif action == "delete_do":
+                    rows = self._remote_buttons(name)
                     out = await self._delete_finish(name, str(extra[0]))
                     rows = [[self._cb("⬅ GitHub", "", "remote_list", 1, ""),
                              self._cb("📁 Проекты", "", "menu")]]
@@ -724,10 +751,11 @@ class GitSyncMod(loader.Module):
                     p = await self._repo(name)
                     url = await self._origin(p)
                     repo = urlsplit(url).path[1:-4]
-                    out, rows = await self._remote_detail(repo), self._remote_buttons(repo)
+                    rows = self._remote_buttons(repo)
+                    out = await self._remote_detail(repo)
                 elif action in ("remote_issues", "remote_pulls", "remote_releases", "remote_actions"):
-                    out = await self._remote_info(name, action[7:])
                     rows = self._remote_buttons(name)
+                    out = await self._remote_info(name, action[7:])
                 elif action == "clone_confirm":
                     self._url(name)
                     out = "Клонировать <b>" + html.escape(name) + "</b> в WebIDE?"
@@ -859,8 +887,16 @@ class GitSyncMod(loader.Module):
                 error = type(exc).__name__
             out = "❌ " + html.escape(error)
             try:
-                if name:
-                    rows = self._buttons(name)
+                if name and self.REPO.fullmatch(name):
+                    rows = self._remote_buttons(name)
+                elif name:
+                    # Preserve context-specific buttons if already resolved.
+                    if action not in ("project_remote", "project_delete"):
+                        rows = self._buttons(name)
+                elif action == "remote_list":
+                    rows = [[self._cb("🔄 Повторить", "", "remote_list", 1, "")],
+                            [self._input_button("📂 Открыть owner/repo", "", "remote_open", "owner/repo")],
+                            [self._cb("⚙ Настройки", "", "settings"), self._cb("⬅ Проекты", "", "menu")]]
             except Exception:
                 pass
         await call.edit(out, reply_markup=rows)
