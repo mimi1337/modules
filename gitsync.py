@@ -32,7 +32,7 @@ class GitHubAPIError(ValueError):
 class GitSyncMod(loader.Module):
     """GitHub + WebIDE: clone, commit, push, pull, branches."""
     strings = {"name": "GitSync"}
-    VERSION = "2.1.0"
+    VERSION = "2.1.1"
     ROOT = Path("/data/runtime/gitsync")
     IDE_MANIFEST = "{\n  \"name\": \"mimi-github-publish\",\n  \"displayName\": \"MiMi GitHub Publish\",\n  \"description\": \"Publish WebIDE projects using local GitSync\",\n  \"version\": \"1.0.0\",\n  \"publisher\": \"mimi\",\n  \"engines\": {\n    \"vscode\": \"^1.74.0\"\n  },\n  \"categories\": [\n    \"Other\"\n  ],\n  \"main\": \"./extension.js\",\n  \"extensionKind\": [\n    \"workspace\"\n  ],\n  \"activationEvents\": [\n    \"onStartupFinished\",\n    \"onCommand:mimi.publish\"\n  ],\n  \"capabilities\": {\n    \"untrustedWorkspaces\": {\n      \"supported\": false\n    }\n  },\n  \"contributes\": {\n    \"commands\": [\n      {\n        \"command\": \"mimi.publish\",\n        \"title\": \"MiMi: Publish to GitHub\",\n        \"icon\": \"$(cloud-upload)\"\n      }\n    ],\n    \"menus\": {\n      \"scm/title\": [\n        {\n          \"command\": \"mimi.publish\",\n          \"group\": \"navigation\"\n        }\n      ]\n    }\n  }\n}"
     IDE_JS = "const vscode = require('vscode');\nconst net = require('net');\nconst path = require('path');\nconst SOCKET = '/data/runtime/gitsync/ide.sock';\nlet busy = false;\nfunction rpc(data) {\n  return new Promise((resolve, reject) => {\n    const conn = net.createConnection(SOCKET);\n    let buffer = '', settled = false;\n    const finish = (error, value) => {\n      if (settled) return;\n      settled = true;\n      conn.destroy();\n      error ? reject(error) : resolve(value);\n    };\n    conn.setEncoding('utf8');\n    conn.setTimeout(600000);\n    conn.on('connect', () => conn.write(JSON.stringify(data) + '\\n'));\n    conn.on('data', chunk => {\n      buffer += chunk;\n      if (buffer.length > 65536) return finish(new Error('GitSync response too large'));\n      const end = buffer.indexOf('\\n');\n      if (end < 0) return;\n      try {\n        const result = JSON.parse(buffer.slice(0, end));\n        if (!result.ok) return finish(new Error(result.error || 'GitSync error'));\n        finish(null, result.data);\n      } catch (e) { finish(e); }\n    });\n    conn.on('timeout', () => finish(new Error('GitSync timeout; check status before retrying')));\n    conn.on('error', () => finish(new Error('GitSync bridge unavailable. Update GitSync in Hikka.')));\n    conn.on('end', () => finish(new Error('GitSync disconnected; check repository before retrying')));\n  });\n}\nasync function project() {\n  const info = await rpc({op:'list'});\n  const root = info.root;\n  const folders = vscode.workspace.workspaceFolders || [];\n  const containing = file => {\n    if (!file) return null;\n    const relative = path.relative(root, file);\n    if (!relative || relative === '..' || relative.startsWith('../') || path.isAbsolute(relative)) return null;\n    const first = relative.split(path.sep)[0];\n    return info.projects.includes(first) ? first : null;\n  };\n  const wholeRoot = folders.some(f => path.resolve(f.uri.fsPath) === path.resolve(root));\n  const eligible = wholeRoot ? info.projects : [...new Set(folders.map(f => containing(f.uri.fsPath)).filter(Boolean))];\n  if (!eligible.length) throw new Error('Open a project folder inside WebIDE/projects first.');\n  if (eligible.length === 1) return eligible[0];\n  const picked = await vscode.window.showQuickPick(eligible, {placeHolder:'Project to publish'});\n  return picked;\n}\nfunction activate(context) {\n  const output = vscode.window.createOutputChannel('MiMi GitSync');\n  const item = vscode.window.createStatusBarItem('mimi.publish', vscode.StatusBarAlignment.Left, 95);\n  item.name = 'MiMi GitHub Publish';\n  item.text = '$(cloud-upload) Publish to GitHub';\n  item.tooltip = 'Save, scan, commit and push the selected WebIDE project';\n  item.command = 'mimi.publish';\n  item.show();\n  context.subscriptions.push(output,item,vscode.commands.registerCommand('mimi.publish', async () => {\n    if (busy) return vscode.window.showWarningMessage('Publication already running.');\n    if (!vscode.workspace.isTrusted) return vscode.window.showWarningMessage('Trust your own workspace before publishing.');\n    busy = true;\n    try {\n      const name = await project();\n      if (!name) return;\n      const state = await rpc({op:'inspect',name});\n      let repo = state.repo;\n      if (!repo) {\n        repo = await vscode.window.showInputBox({title:'GitHub repository',prompt:'Existing repository: owner/repo or https://github.com/owner/repo',ignoreFocusOut:true});\n        if (!repo) return;\n      }\n      const target = await rpc({op:'target',name,repo});\n      const destination = target.repo + ' / ' + target.branch;\n      const answer = await vscode.window.showWarningMessage(\n        'Publish '+name+' → '+destination+' ('+(target.private?'PRIVATE':'PUBLIC')+')?',\n        {modal:true,detail:'Save files, scan for common secrets, commit and push. No force push. Review code before publishing.'},'Publish');\n      if (answer !== 'Publish') return;\n      if (!await vscode.workspace.saveAll(false)) throw new Error('Some files could not be saved.');\n      item.text = '$(sync~spin) Publishing...';\n      const result = await vscode.window.withProgress({location:vscode.ProgressLocation.Notification,title:'MiMi: publishing '+name,cancellable:false},()=>rpc({\n        op:'publish',name,repo:target.repo,id:target.id,private:target.private,branch:target.branch\n      }));\n      output.appendLine(result.message);\n      const action = await vscode.window.showInformationMessage('Published to '+destination,'Open GitHub','Show output');\n      if (action==='Open GitHub') await vscode.env.openExternal(vscode.Uri.parse('https://github.com/'+target.repo));\n      if (action==='Show output') output.show(true);\n    } catch (e) {\n      output.appendLine(String(e.message || e));\n      const action = await vscode.window.showErrorMessage('MiMi: '+String(e.message || e).slice(0,400),'Show output');\n      if (action==='Show output') output.show(true);\n    } finally {\n      item.text = '$(cloud-upload) Publish to GitHub';\n      busy = false;\n    }\n  }));\n}\nmodule.exports={activate};\n"
@@ -958,7 +958,7 @@ class GitSyncMod(loader.Module):
                      self._input_button("📥 Clone", "", "clone", "owner/repo или HTTPS URL")])
         rows.append([self._cb("⚙ Настройки", "", "settings"), self._cb("🔄 Обновить", "", "menu", page)])
         rows.append([{"text": "✖ Закрыть", "action": "close"}])
-        return ("🐙 <b>GitSync v2.1.0</b>\n" +
+        return ("🐙 <b>GitSync v2.1.1</b>\n" +
                 ("🟢 PAT настроен" if self._token() else "⚪ PAT не настроен") +
                 "\nПроекты WebIDE: {} · {}/{}\n".format(len(projects), page+1, pages) +
                 ("Скрыто недоступных GitHub-репозиториев: {} (404)\n".format(hidden) if hidden else "") +
@@ -1040,7 +1040,7 @@ class GitSyncMod(loader.Module):
                 elif action == "auth_help":
                     out = ("🔒 <b>Подключение GitHub</b>\n"
                            "Существующий PAT сохраняется при обновлении.\n"
-                           "Для нового PAT: открой конфигурацию GitSync в Избранном или сохрани токен через SSH в /data/runtime/gitsync/token (права 600).\n"
+                           "Для нового PAT: в Избранном введи <code>.gs token TOKEN</code>. Сообщение с токеном будет удалено до проверки GitHub.\n"
                            "Не вводи токены в обычные inline-запросы или группы.")
                     rows = [[{"text": "Создать PAT", "url": "https://github.com/settings/personal-access-tokens/new"}],
                             [self._cb("⬅ Настройки", "", "settings")]]
@@ -1170,8 +1170,50 @@ class GitSyncMod(loader.Module):
 
     @loader.owner
     async def gscmd(self, message):
-        """Открыть GitSync — все действия через inline-меню."""
+        """Открыть GitSync; token TOKEN — подключить PAT только в Избранном."""
         if not message.out or message.sender_id != self._owner:
+            return
+        raw = (utils.get_args_raw(message) or "").strip()
+        parts = raw.split(maxsplit=1)
+        if parts and parts[0].lower() == "token":
+            if message.chat_id != self._owner:
+                if len(parts) == 2:
+                    try:
+                        await message.delete()
+                    except Exception:
+                        pass
+                    # A group message may already have been seen or copied.
+                    await self._client.send_message(message.chat_id,
+                        "❌ PAT мог попасть в общий чат. Отзови его на GitHub. Новый токен вводи только в Избранном.")
+                else:
+                    await utils.answer(message, "🔒 Подключение PAT доступно только в Избранном.")
+                return
+            if len(parts) != 2:
+                await utils.answer(message, "🔑 Используй <code>.gs token TOKEN</code> в Избранном.")
+                return
+            token = parts[1].strip()
+            try:
+                await message.delete()
+            except Exception:
+                await self._client.send_message(self._owner, "❌ Не удалось удалить сообщение с PAT. Удали его вручную; токен не сохранён.")
+                return
+            try:
+                if not re.fullmatch(r"(?:ghp_[A-Za-z0-9]{25,}|github_pat_[A-Za-z0-9_]{25,})", token):
+                    raise ValueError("Некорректный формат GitHub PAT")
+                async with self._lock:
+                    account = await self._api("GET", "/user", token=token)
+                    login = account.get("login")
+                    if not isinstance(login, str) or not login:
+                        raise ValueError("GitHub не подтвердил аккаунт")
+                    self._write(self._root() / "token", token)
+                    # The new file token must take precedence over older configured credentials.
+                    self.config["github_token"] = ""
+                    self._delete_pending.clear()
+                result = "✅ GitHub подключён: @" + login + "\nPAT сохранён. Открой .gs"
+            except Exception as exc:
+                result = "❌ " + (str(exc) if isinstance(exc, ValueError) else type(exc).__name__)
+                result = result.replace(token, "[REDACTED]")
+            await self._client.send_message(self._owner, result, parse_mode=None)
             return
         try:
             async with self._lock:
