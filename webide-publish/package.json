@@ -1,8 +1,8 @@
 {
   "name": "mimi-github-publish",
-  "displayName": "MiMi GitHub Publish & Release",
+  "displayName": "MiMi WebIDE Tools",
   "description": "Publish WebIDE projects using local GitSync",
-  "version": "1.1.0",
+  "version": "1.2.0",
   "publisher": "mimi",
   "engines": {
     "vscode": "^1.74.0"
@@ -17,7 +17,9 @@
   "activationEvents": [
     "onStartupFinished",
     "onCommand:mimi.publish",
-    "onCommand:mimi.release"
+    "onCommand:mimi.release",
+    "onCommand:mimi.preview",
+    "onCommand:mimi.previewStop"
   ],
   "capabilities": {
     "untrustedWorkspaces": {
@@ -35,6 +37,15 @@
         "command": "mimi.release",
         "title": "MiMi: Create GitHub Release",
         "icon": "$(package)"
+      },
+      {
+        "command": "mimi.preview",
+        "title": "MiMi: Preview Website",
+        "icon": "$(globe)"
+      },
+      {
+        "command": "mimi.previewStop",
+        "title": "MiMi: Stop Website Preview"
       }
     ],
     "menus": {
@@ -46,6 +57,20 @@
         {
           "command": "mimi.release",
           "group": "navigation@2"
+        }
+      ],
+      "editor/title": [
+        {
+          "command": "mimi.preview",
+          "when": "resourceExtname == .html || resourceExtname == .htm",
+          "group": "navigation"
+        }
+      ],
+      "explorer/context": [
+        {
+          "command": "mimi.preview",
+          "when": "resourceExtname == .html || resourceExtname == .htm",
+          "group": "navigation"
         }
       ]
     }
