@@ -24,7 +24,7 @@ from .. import loader, utils
 class GitSyncMod(loader.Module):
     """GitHub + WebIDE: clone, commit, push, pull, branches."""
     strings = {"name": "GitSync"}
-    VERSION = "2.0.1"
+    VERSION = "2.0.2"
     ROOT = Path("/data/runtime/gitsync")
     LIMIT = 2 * 1024 * 1024
     REPO = re.compile(r"[A-Za-z0-9][A-Za-z0-9-]{0,38}/[A-Za-z0-9_.-]{1,100}\Z")
@@ -504,11 +504,11 @@ class GitSyncMod(loader.Module):
         return "🗑 <b>Репозиторий удалён:</b> " + html.escape(repo) + "\nЛокальные файлы сохранены. Старый origin остаётся в локальном Git."
 
     def _remote_buttons(self, repo):
-        return [[self._cb("📥 Clone", repo, "clone_confirm"),
+        return [[self._cb("🗑 УДАЛИТЬ РЕПОЗИТОРИЙ", repo, "delete_begin")],
+                [self._cb("📥 Clone", repo, "clone_confirm"),
                  {"text": "🌐 GitHub", "url": self._url(repo)[:-4]}],
                 [self._cb("🐛 Issues", repo, "remote_issues"), self._cb("🔀 Pull Requests", repo, "remote_pulls")],
                 [self._cb("📦 Releases", repo, "remote_releases"), self._cb("⚙ Actions", repo, "remote_actions")],
-                [self._cb("🗑 Удалить репозиторий", repo, "delete_begin")],
                 [self._cb("🔄 Обновить", repo, "remote_detail"), self._cb("⬅ GitHub", "", "remote_list", 1, "")]]
 
     async def _remote_detail(self, repo):
@@ -670,13 +670,13 @@ class GitSyncMod(loader.Module):
         if not (p / ".git").exists():
             return [[self._cb("➕ Создать репозиторий", name, "create_menu")],
                     [self._cb("📁 Git init", name, "init")], [back]]
-        return [[self._cb("📤 Push", name, "push_confirm"), self._cb("📥 Pull", name, "pull")],
+        return [[self._cb("🗑 УДАЛИТЬ РЕПОЗИТОРИЙ", name, "project_delete")],
+                [self._cb("📤 Push", name, "push_confirm"), self._cb("📥 Pull", name, "pull")],
                 [self._cb("📝 Commit", name, "commit_confirm"), self._cb("🔍 Diff stat", name, "diff")],
                 [self._cb("🌿 Ветки", name, "branches"), self._cb("📜 История", name, "history")],
                 [self._cb("➕ Создать репозиторий", name, "create_menu"), self._cb("💻 Путь проекта", name, "ide")],
                 [self._input_button("🔗 Подключить origin", name, "origin", "owner/repo")],
                 [self._cb("☁ GitHub", name, "project_remote"), self._cb("📡 Fetch", name, "fetch")],
-                [self._cb("🗑 Удалить с GitHub", name, "project_delete")],
                 [back, self._cb("🔄 Обновить", name, "status")]]
 
     def _menu(self, page=0):
@@ -699,7 +699,7 @@ class GitSyncMod(loader.Module):
                      self._input_button("📥 Clone", "", "clone", "owner/repo или HTTPS URL")])
         rows.append([self._cb("⚙ Настройки", "", "settings"), self._cb("🔄 Обновить", "", "menu", page)])
         rows.append([{"text": "✖ Закрыть", "action": "close"}])
-        return ("🐙 <b>GitSync v2.0.1</b>\n" +
+        return ("🐙 <b>GitSync v2.0.2</b>\n" +
                 ("🟢 PAT настроен" if self._token() else "⚪ PAT не настроен") +
                 "\nПроекты WebIDE: {} · {}/{}\n".format(len(projects), page+1, pages) +
                 ("Выбери проект." if projects else "Создай репозиторий кнопкой ниже."), rows)
