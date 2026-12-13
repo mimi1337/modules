@@ -20,11 +20,17 @@ import aiohttp
 from .. import loader, utils
 
 
+class GitHubAPIError(ValueError):
+    def __init__(self, status, message):
+        super().__init__(message)
+        self.status = status
+
+
 @loader.tds
 class GitSyncMod(loader.Module):
     """GitHub + WebIDE: clone, commit, push, pull, branches."""
     strings = {"name": "GitSync"}
-    VERSION = "2.0.3"
+    VERSION = "2.0.4"
     ROOT = Path("/data/runtime/gitsync")
     LIMIT = 2 * 1024 * 1024
     REPO = re.compile(r"[A-Za-z0-9][A-Za-z0-9-]{0,38}/[A-Za-z0-9_.-]{1,100}\Z")
@@ -358,7 +364,7 @@ class GitSyncMod(loader.Module):
                     required = response.headers.get("X-Accepted-GitHub-Permissions", "")
                     if required and re.fullmatch(r"[A-Za-z0-9_=,; \-]{1,300}", required):
                         msg += "\nНеобходимые разрешения API: " + required
-                    raise ValueError(msg)
+                    raise GitHubAPIError(response.status, msg)
                 return await response.json()
 
     async def _create(self, name, repo_name, private=True):
@@ -679,10 +685,58 @@ class GitSyncMod(loader.Module):
                 [back, self._cb("🔄 Обновить", name, "status")],
                 [self._cb("🗑 Удалить репозиторий", name, "project_delete")]]
 
-    def _menu(self, page=0):
+    async def _filter_projects(self, projects):
+        """Only hide GitHub origins returning 404; never remove local data."""
+        token = self._token()
+        if not token:
+            return projects, 0, 0
+        linked = {}
+        unknown = 0
+        for p in projects:
+            if not (p / ".git").is_dir() or (p / ".git").is_symlink():
+                continue
+            try:
+                origin = await self._origin(p)
+                repo = urlsplit(origin).path[1:-4]
+                self._url(repo)
+                linked[p] = repo
+            except Exception:
+                # Unlinked projects and unsupported remotes stay visible.
+                continue
+        if not linked:
+            return projects, 0, 0
+        semaphore = asyncio.Semaphore(5)
+
+        async def verify(repo):
+            async with semaphore:
+                try:
+                    await asyncio.wait_for(self._api("GET", "/repos/" + repo, token=token), timeout=8)
+                    return "ok"
+                except GitHubAPIError as exc:
+                    return "missing" if exc.status == 404 else "unknown"
+                except Exception:
+                    return "unknown"
+
+        repos = list(dict.fromkeys(linked.values()))
+        tasks = {repo: asyncio.ensure_future(verify(repo)) for repo in repos}
+        try:
+            done, pending = await asyncio.wait(list(tasks.values()), timeout=18)
+        finally:
+            for task in tasks.values():
+                if not task.done():
+                    task.cancel()
+            await asyncio.gather(*tasks.values(), return_exceptions=True)
+        states = {repo: task.result() if not task.cancelled() and task.exception() is None else "unknown"
+                  for repo, task in tasks.items()}
+        hidden = {p for p, repo in linked.items() if states[repo] == "missing"}
+        unknown = sum(states[repo] == "unknown" for repo in linked.values())
+        return [p for p in projects if p not in hidden], len(hidden), unknown
+
+    async def _menu(self, page=0):
         projects = sorted(p for p in self._projects().iterdir()
                           if p.is_dir() and not p.is_symlink() and not p.name.startswith(".")
                           and len(p.name) <= 150 and p.name.isprintable() and "\\" not in p.name)
+        projects, hidden, unknown = await self._filter_projects(projects)
         pages = max(1, (len(projects) + 7) // 8)
         page = max(0, min(page, pages - 1))
         rows = [[self._cb(("🐙 " if (p / ".git").is_dir() else "📁 ") + p.name[:45], p.name, "status")]
@@ -699,9 +753,11 @@ class GitSyncMod(loader.Module):
                      self._input_button("📥 Clone", "", "clone", "owner/repo или HTTPS URL")])
         rows.append([self._cb("⚙ Настройки", "", "settings"), self._cb("🔄 Обновить", "", "menu", page)])
         rows.append([{"text": "✖ Закрыть", "action": "close"}])
-        return ("🐙 <b>GitSync v2.0.3</b>\n" +
+        return ("🐙 <b>GitSync v2.0.4</b>\n" +
                 ("🟢 PAT настроен" if self._token() else "⚪ PAT не настроен") +
                 "\nПроекты WebIDE: {} · {}/{}\n".format(len(projects), page+1, pages) +
+                ("Скрыто недоступных GitHub-репозиториев: {} (404)\n".format(hidden) if hidden else "") +
+                ("Не удалось проверить: {} — оставлены в списке.\n".format(unknown) if unknown else "") +
                 ("Выбери проект." if projects else "Создай репозиторий кнопкой ниже."), rows)
 
     async def _panel(self, call, name, action, *extra):
@@ -713,7 +769,7 @@ class GitSyncMod(loader.Module):
         try:
             async with self._lock:
                 if action == "menu":
-                    out, rows = self._menu(extra[0] if extra else 0)
+                    out, rows = await self._menu(extra[0] if extra else 0)
                 elif action == "remote_list":
                     out, rows = await self._remote_list(extra[0] if extra else 1, extra[1] if len(extra)>1 else "")
                 elif action == "remote_detail":
@@ -908,7 +964,7 @@ class GitSyncMod(loader.Module):
             return
         try:
             async with self._lock:
-                out, rows = self._menu()
+                out, rows = await self._menu()
             ok = await self.inline.form(text=out, message=message, reply_markup=rows,
                                         force_me=True, ttl=600)
             if not ok:
