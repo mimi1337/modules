@@ -3,13 +3,14 @@
 # SPDX-License-Identifier: AGPL-3.0-or-later
 """Text-only manual BFG bridge for Hikka. No automatic farming."""
 import asyncio
+import re
 import time
 from collections import OrderedDict
 
-from telethon.errors import FloodWaitError, MessageNotModifiedError, RPCError
+from telethon.errors import FloodWaitError, MessageNotModifiedError
 from .. import loader
 
-__version__ = (2, 2, 0)
+__version__ = (2, 3, 0)
 
 
 @loader.tds
@@ -54,11 +55,86 @@ class MiMiBFGMod(loader.Module):
             raise ValueError("Модуль выгружен")
         self._last = time.monotonic()
 
-    async def _reply(self, origin, text, entities=None):
+    _PROMO = re.compile(
+        r"любишь\s+кофе|нажми\s*[,!:\-—]?\s*чтобы\s+выпить|"
+        r"собери\s+(?:свой\s+)?гарем|"
+        r"(?:^|\s)реклама\s*[:!]|"
+        r"подпишись\s+на|подписывайся\s+на|"
+        r"переходи\s+(?:по\s+ссылке|в\s+(?:бот|канал))|"
+        r"рекламная\s+интеграция",
+        re.IGNORECASE,
+    )
+    _URL = re.compile(
+        r"(?i)(?:https?://|tg://|www\.)[^\s<>()]+|"
+        r"(?<![\w@])(?:[\w-]+\.)+(?:[a-z]{2,24}|рф|рус|қаз)"
+        r"(?![\w])(?:/[^\s<>()]*)?"
+    )
+    _MENTION = re.compile(r"(?<!\w)@[A-Za-z0-9_]{3,}")
+    _LINK_TYPES = {"MessageEntityTextUrl", "MessageEntityUrl",
+                   "MessageEntityEmail", "MessageEntityMention",
+                   "MessageEntityMentionName", "InputMessageEntityMentionName"}
+    _GAME_LINE = re.compile(
+        r"^\s*[\W_]*(?:ник|деньги|баланс|йены|банк|биткоины|"
+        r"кэш|уровень|опыт|клан|доход|налог|стоимость|"
+        r"ресурс|количество|место|игрок)\s*[:：]|"
+        r"^\s*[\W_]*\d+[.)]\s",
+        re.IGNORECASE,
+    )
+
+    @classmethod
+    def _clean_response(cls, text, entities=None):
+        """Keep game text, discard promotional footers and clickable links."""
+        links = [
+            (int(e.offset), int(e.offset) + int(e.length))
+            for e in (entities or [])
+            if type(e).__name__ in cls._LINK_TYPES
+        ]
+        blocks, block = [], []
+        offset = 0
+        for raw in str(text or "").splitlines(keepends=True):
+            line = raw.rstrip("\r\n")
+            width = len(line.encode("utf-16-le")) // 2
+            end = offset + width
+            has_link = any(x < end and y > offset for x, y in links)
+            offset += len(raw.encode("utf-16-le")) // 2
+            if not line.strip():
+                if block:
+                    blocks.append(block)
+                    block = []
+                continue
+            block.append((line, has_link or bool(cls._URL.search(line))))
+        if block:
+            blocks.append(block)
+
+        cleaned = []
+        for index, block in enumerate(blocks):
+            # BFG often appends a separate promotional paragraph with a
+            # hidden Telegram link. Do not copy that footer into the group.
+            if (index > 0 and index == len(blocks) - 1
+                    and len(block) <= 4 and any(link for _, link in block)
+                    and not any(cls._GAME_LINE.search(line) for line, _ in block)):
+                continue
+            kept = []
+            for line, linked in block:
+                if cls._PROMO.search(line):
+                    continue
+                # Isolated linked last line may be an unrecognized ad.
+                if (linked and index == len(blocks) - 1
+                        and len(block) > 1 and line == block[-1][0]
+                        and not cls._GAME_LINE.search(line)):
+                    continue
+                line = cls._URL.sub("", line)
+                line = cls._MENTION.sub("", line).strip()
+                if line and any(char.isalnum() for char in line):
+                    kept.append(line)
+            if kept:
+                cleaned.append("\n".join(kept))
+        return "\n\n".join(cleaned)
+
+    async def _reply(self, origin, text):
         if self._closing:
             return
-        # Edit the original command instead of sending a second message.
-        # Keep Telegram's UTF-16 limit without splitting surrogate pairs.
+        # Plain text only: never propagate BFG's hyperlink entities.
         text = str(text)
         chunks = []
         start = units = 0
@@ -69,21 +145,10 @@ class MiMiBFGMod(loader.Module):
                 start, units = index, 0
             units += size
         chunks.append(text[start:])
-        # Preserve the original BFG formatting when it fits in one message.
         try:
-            if len(chunks) == 1 and entities:
-                try:
-                    await origin.edit(chunks[0], formatting_entities=entities,
-                                      link_preview=False)
-                except RPCError as exc:
-                    if getattr(exc, "code", None) != 400:
-                        raise
-                    await origin.edit(chunks[0], parse_mode=None, link_preview=False)
-            else:
-                await origin.edit(chunks[0], parse_mode=None, link_preview=False)
+            await origin.edit(chunks[0], parse_mode=None, link_preview=False)
         except MessageNotModifiedError:
             pass
-        # Only responses exceeding the Telegram message limit need extra messages.
         for chunk in chunks[1:]:
             if self._closing:
                 break
@@ -95,10 +160,8 @@ class MiMiBFGMod(loader.Module):
                                              exclusive=True) as conv:
             sent = await conv.send_message(command, parse_mode=None)
             response = await conv.get_response(sent)
-        await self._reply(
-            origin, response.raw_text or "Ответ BFG не содержит текста.",
-            entities=response.entities if response.raw_text else None,
-        )
+        text = self._clean_response(response.raw_text, response.entities)
+        await self._reply(origin, text or "BFG не прислал игрового текста без ссылок и рекламы.")
 
     async def _dispatch(self, message, command):
         if self._closing or self._owner is None or not message.out or message.sender_id != self._owner:
@@ -116,7 +179,6 @@ class MiMiBFGMod(loader.Module):
                 if message.chat_id == bot.id:
                     return
                 command = self.ALIASES.get(command.casefold(), command)
-                await self._reply(message, "⏳ BFG: " + command + "…")
                 await self._send(message, bot, command)
             except FloodWaitError as exc:
                 self._wait_until = time.monotonic() + max(1, exc.seconds)
