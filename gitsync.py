@@ -13,6 +13,8 @@ import shlex
 import shutil
 import signal
 import tempfile
+import stat
+import zipfile
 from pathlib import Path
 from urllib.parse import urlsplit, quote
 
@@ -30,8 +32,10 @@ class GitHubAPIError(ValueError):
 class GitSyncMod(loader.Module):
     """GitHub + WebIDE: clone, commit, push, pull, branches."""
     strings = {"name": "GitSync"}
-    VERSION = "2.0.4"
+    VERSION = "2.1.0"
     ROOT = Path("/data/runtime/gitsync")
+    IDE_MANIFEST = "{\n  \"name\": \"mimi-github-publish\",\n  \"displayName\": \"MiMi GitHub Publish\",\n  \"description\": \"Publish WebIDE projects using local GitSync\",\n  \"version\": \"1.0.0\",\n  \"publisher\": \"mimi\",\n  \"engines\": {\n    \"vscode\": \"^1.74.0\"\n  },\n  \"categories\": [\n    \"Other\"\n  ],\n  \"main\": \"./extension.js\",\n  \"extensionKind\": [\n    \"workspace\"\n  ],\n  \"activationEvents\": [\n    \"onStartupFinished\",\n    \"onCommand:mimi.publish\"\n  ],\n  \"capabilities\": {\n    \"untrustedWorkspaces\": {\n      \"supported\": false\n    }\n  },\n  \"contributes\": {\n    \"commands\": [\n      {\n        \"command\": \"mimi.publish\",\n        \"title\": \"MiMi: Publish to GitHub\",\n        \"icon\": \"$(cloud-upload)\"\n      }\n    ],\n    \"menus\": {\n      \"scm/title\": [\n        {\n          \"command\": \"mimi.publish\",\n          \"group\": \"navigation\"\n        }\n      ]\n    }\n  }\n}"
+    IDE_JS = "const vscode = require('vscode');\nconst net = require('net');\nconst path = require('path');\nconst SOCKET = '/data/runtime/gitsync/ide.sock';\nlet busy = false;\nfunction rpc(data) {\n  return new Promise((resolve, reject) => {\n    const conn = net.createConnection(SOCKET);\n    let buffer = '', settled = false;\n    const finish = (error, value) => {\n      if (settled) return;\n      settled = true;\n      conn.destroy();\n      error ? reject(error) : resolve(value);\n    };\n    conn.setEncoding('utf8');\n    conn.setTimeout(600000);\n    conn.on('connect', () => conn.write(JSON.stringify(data) + '\\n'));\n    conn.on('data', chunk => {\n      buffer += chunk;\n      if (buffer.length > 65536) return finish(new Error('GitSync response too large'));\n      const end = buffer.indexOf('\\n');\n      if (end < 0) return;\n      try {\n        const result = JSON.parse(buffer.slice(0, end));\n        if (!result.ok) return finish(new Error(result.error || 'GitSync error'));\n        finish(null, result.data);\n      } catch (e) { finish(e); }\n    });\n    conn.on('timeout', () => finish(new Error('GitSync timeout; check status before retrying')));\n    conn.on('error', () => finish(new Error('GitSync bridge unavailable. Update GitSync in Hikka.')));\n    conn.on('end', () => finish(new Error('GitSync disconnected; check repository before retrying')));\n  });\n}\nasync function project() {\n  const info = await rpc({op:'list'});\n  const root = info.root;\n  const folders = vscode.workspace.workspaceFolders || [];\n  const containing = file => {\n    if (!file) return null;\n    const relative = path.relative(root, file);\n    if (!relative || relative === '..' || relative.startsWith('../') || path.isAbsolute(relative)) return null;\n    const first = relative.split(path.sep)[0];\n    return info.projects.includes(first) ? first : null;\n  };\n  const wholeRoot = folders.some(f => path.resolve(f.uri.fsPath) === path.resolve(root));\n  const eligible = wholeRoot ? info.projects : [...new Set(folders.map(f => containing(f.uri.fsPath)).filter(Boolean))];\n  if (!eligible.length) throw new Error('Open a project folder inside WebIDE/projects first.');\n  if (eligible.length === 1) return eligible[0];\n  const picked = await vscode.window.showQuickPick(eligible, {placeHolder:'Project to publish'});\n  return picked;\n}\nfunction activate(context) {\n  const output = vscode.window.createOutputChannel('MiMi GitSync');\n  const item = vscode.window.createStatusBarItem('mimi.publish', vscode.StatusBarAlignment.Left, 95);\n  item.name = 'MiMi GitHub Publish';\n  item.text = '$(cloud-upload) Publish to GitHub';\n  item.tooltip = 'Save, scan, commit and push the selected WebIDE project';\n  item.command = 'mimi.publish';\n  item.show();\n  context.subscriptions.push(output,item,vscode.commands.registerCommand('mimi.publish', async () => {\n    if (busy) return vscode.window.showWarningMessage('Publication already running.');\n    if (!vscode.workspace.isTrusted) return vscode.window.showWarningMessage('Trust your own workspace before publishing.');\n    busy = true;\n    try {\n      const name = await project();\n      if (!name) return;\n      const state = await rpc({op:'inspect',name});\n      let repo = state.repo;\n      if (!repo) {\n        repo = await vscode.window.showInputBox({title:'GitHub repository',prompt:'Existing repository: owner/repo or https://github.com/owner/repo',ignoreFocusOut:true});\n        if (!repo) return;\n      }\n      const target = await rpc({op:'target',name,repo});\n      const destination = target.repo + ' / ' + target.branch;\n      const answer = await vscode.window.showWarningMessage(\n        'Publish '+name+' → '+destination+' ('+(target.private?'PRIVATE':'PUBLIC')+')?',\n        {modal:true,detail:'Save files, scan for common secrets, commit and push. No force push. Review code before publishing.'},'Publish');\n      if (answer !== 'Publish') return;\n      if (!await vscode.workspace.saveAll(false)) throw new Error('Some files could not be saved.');\n      item.text = '$(sync~spin) Publishing...';\n      const result = await vscode.window.withProgress({location:vscode.ProgressLocation.Notification,title:'MiMi: publishing '+name,cancellable:false},()=>rpc({\n        op:'publish',name,repo:target.repo,id:target.id,private:target.private,branch:target.branch\n      }));\n      output.appendLine(result.message);\n      const action = await vscode.window.showInformationMessage('Published to '+destination,'Open GitHub','Show output');\n      if (action==='Open GitHub') await vscode.env.openExternal(vscode.Uri.parse('https://github.com/'+target.repo));\n      if (action==='Show output') output.show(true);\n    } catch (e) {\n      output.appendLine(String(e.message || e));\n      const action = await vscode.window.showErrorMessage('MiMi: '+String(e.message || e).slice(0,400),'Show output');\n      if (action==='Show output') output.show(true);\n    } finally {\n      item.text = '$(cloud-upload) Publish to GitHub';\n      busy = false;\n    }\n  }));\n}\nmodule.exports={activate};\n"
     LIMIT = 2 * 1024 * 1024
     REPO = re.compile(r"[A-Za-z0-9][A-Za-z0-9-]{0,38}/[A-Za-z0-9_.-]{1,100}\Z")
     SECRET = re.compile(
@@ -53,13 +57,212 @@ class GitSyncMod(loader.Module):
         self._lock = asyncio.Lock()
         self._active = None
         self._delete_pending = {}
+        self._ide_server = None
+        self._ide_tasks = set()
+        self._ide_install_task = None
+        self._ide_install_lock = asyncio.Lock()
+        self._ide_status = "Не установлен"
+        self._ide_socket_inode = None
 
     async def client_ready(self):
         self._owner = int((await self._client.get_me()).id)
+        try:
+            await self._ide_bridge_start()
+            self._ide_install_task = asyncio.ensure_future(self._ide_auto_install())
+        except Exception as exc:
+            self._ide_status = "Bridge: " + type(exc).__name__
 
     async def on_unload(self):
+        if self._ide_server:
+            self._ide_server.close()
+            await self._ide_server.wait_closed()
+        tasks = list(self._ide_tasks)
+        if self._ide_install_task:
+            tasks.append(self._ide_install_task)
+        for task in tasks:
+            if not task.done():
+                task.cancel()
+        if tasks:
+            await asyncio.gather(*tasks, return_exceptions=True)
         if self._active:
             await self._terminate(self._active)
+        p = self.ROOT / "ide.sock"
+        try:
+            if self._ide_socket_inode and p.lstat().st_ino == self._ide_socket_inode:
+                p.unlink()
+        except OSError:
+            pass
+
+    async def _ide_bridge_start(self):
+        p = self._root() / "ide.sock"
+        if p.exists() or p.is_symlink():
+            info = p.lstat()
+            if not stat.S_ISSOCK(info.st_mode) or info.st_uid != os.geteuid():
+                raise ValueError("Некорректный сокет GitSync")
+            try:
+                _, writer = await asyncio.wait_for(asyncio.open_unix_connection(str(p)), 1)
+            except (ConnectionRefusedError, FileNotFoundError):
+                p.unlink(missing_ok=True)
+            else:
+                writer.close()
+                await writer.wait_closed()
+                raise ValueError("GitSync bridge already running")
+        self._ide_server = await asyncio.start_unix_server(self._ide_connection, path=str(p), limit=8192)
+        os.chmod(str(p), 0o600)
+        self._ide_socket_inode = p.lstat().st_ino
+
+    async def _ide_connection(self, reader, writer):
+        task = asyncio.current_task()
+        self._ide_tasks.add(task)
+        try:
+            try:
+                line = await asyncio.wait_for(reader.readline(), 5)
+                if not line or len(line) > 8192:
+                    return
+                request = json.loads(line)
+                if not isinstance(request, dict):
+                    raise ValueError("Некорректный запрос")
+                async with self._lock:
+                    data = await asyncio.wait_for(self._ide_rpc(request), 540)
+                reply = {"ok": True, "data": data}
+            except Exception as exc:
+                try:
+                    error = self._redact(str(exc))[:1800] if isinstance(exc, ValueError) else type(exc).__name__
+                except Exception:
+                    error = type(exc).__name__
+                reply = {"ok": False, "error": error}
+            writer.write(json.dumps(reply, ensure_ascii=False).encode("utf-8") + b"\n")
+            await asyncio.wait_for(writer.drain(), 5)
+        except (OSError, asyncio.TimeoutError):
+            pass
+        finally:
+            writer.close()
+            self._ide_tasks.discard(task)
+            try:
+                await writer.wait_closed()
+            except OSError:
+                pass
+
+    async def _ide_inspect(self, name):
+        p = self._project(name)
+        if not (p / ".git").exists():
+            return p, "", "main"
+        p = await self._repo(name)
+        branch = await self._branch(p)
+        remotes = (await self._txt(p, "remote")).splitlines()
+        repo = urlsplit(await self._origin(p)).path[1:-4] if "origin" in remotes else ""
+        return p, repo, branch
+
+    async def _ide_target(self, name, value):
+        p, existing, branch = await self._ide_inspect(name)
+        if not isinstance(value, str):
+            raise ValueError("Укажи owner/repo")
+        if value.startswith("https://"):
+            value = urlsplit(self._safe_url(value)).path[1:-4]
+        self._url(value)
+        if existing and existing.casefold() != value.casefold():
+            raise ValueError("origin уже привязан к другому репозиторию")
+        data = await self._api("GET", "/repos/" + value)
+        full = data.get("full_name")
+        if not isinstance(full, str) or full.casefold() != value.casefold():
+            raise ValueError("GitHub вернул другой репозиторий")
+        self._url(full)
+        if not isinstance(data.get("id"), int) or not isinstance(data.get("private"), bool):
+            raise ValueError("Не удалось подтвердить репозиторий")
+        if data.get("archived") or data.get("disabled") or (data.get("permissions") or {}).get("push") is False:
+            raise ValueError("Репозиторий недоступен для записи")
+        return p, existing, {"repo": full, "id": data["id"], "private": data["private"], "branch": branch}
+
+    async def _ide_rpc(self, request):
+        op = request.get("op")
+        if op == "list":
+            root = self._projects()
+            names = sorted(p.name for p in root.iterdir() if p.is_dir() and not p.is_symlink()
+                           and not p.name.startswith(".") and p.name.isprintable()
+                           and len(p.name) <= 150 and "\\" not in p.name)
+            return {"root": str(root), "projects": names[:300]}
+        if op not in ("inspect", "target", "publish"):
+            raise ValueError("Unsupported operation")
+        name = request.get("name")
+        if not isinstance(name, str):
+            raise ValueError("Укажи папку проекта")
+        if op == "inspect":
+            _, repo, branch = await self._ide_inspect(name)
+            return {"repo": repo, "branch": branch}
+        p, existing, target = await self._ide_target(name, request.get("repo"))
+        if op == "target":
+            return target
+        if any(request.get(k) != target[k] for k in ("repo", "id", "private", "branch")):
+            raise ValueError("Репозиторий, видимость или ветка изменились. Повтори подтверждение.")
+        if not (p / ".git").exists():
+            await self._git(p, "init", "-b", "main")
+        p = await self._repo(name)
+        if not existing:
+            await self._git(p, "remote", "add", "origin", self._url(target["repo"]))
+        if await self._branch(p) != target["branch"]:
+            raise ValueError("Ветка изменилась")
+        commit = await self._commit(p, "Update from MiMi WebIDE")
+        code, _ = await self._git(p, "rev-parse", "--verify", "HEAD", check=False)
+        if code != 0:
+            raise ValueError("Нет безопасных файлов для первого коммита")
+        _, _, latest = await self._ide_target(name, target["repo"])
+        if latest != target:
+            raise ValueError("Цель изменилась. Коммит сохранён локально, push отменён.")
+        try:
+            pushed = await self._push(p)
+        except Exception as exc:
+            raise ValueError("Коммит сохранён локально (если были изменения). Push не подтверждён: " +
+                             (str(exc) if isinstance(exc, ValueError) else type(exc).__name__))
+        return {"message": commit + "\n" + pushed}
+
+    async def _ide_auto_install(self):
+        try:
+            await self._ide_install()
+        except Exception as exc:
+            self._ide_status = "Ошибка установки: " + (str(exc)[:180] if isinstance(exc, ValueError) else type(exc).__name__)
+
+    async def _ide_install(self, force=False):
+        async with self._ide_install_lock:
+            if not self._ide_server:
+                raise ValueError("Локальный bridge не запущен")
+            root = self._root()
+            ide = self._projects().parent
+            exe = shutil.which("code-server")
+            if not exe or not (ide / "extensions").is_dir() or not (ide / "user-data").is_dir():
+                raise ValueError("Сначала запусти WebIDE")
+            marker = root / "ide-extension-version"
+            if not force and marker.is_file() and not marker.is_symlink() and marker.read_text() == "1.0.0" and (ide / "extensions" / "mimi.mimi-github-publish-1.0.0").is_dir():
+                self._ide_status = "Установлен"
+                return
+            self._ide_status = "Установка"
+            manifest = '''<?xml version="1.0" encoding="utf-8"?>
+<PackageManifest Version="2.0.0" xmlns="http://schemas.microsoft.com/developer/vsx-schema/2011" xmlns:d="http://schemas.microsoft.com/developer/vsx-schema-design/2011"><Metadata><Identity Language="en-US" Id="mimi-github-publish" Version="1.0.0" Publisher="mimi"/><DisplayName>MiMi GitHub Publish</DisplayName><Description xml:space="preserve">Publish WebIDE projects</Description><Categories>Other</Categories><Properties><Property Id="Microsoft.VisualStudio.Code.Engine" Value="^1.74.0"/><Property Id="Microsoft.VisualStudio.Code.ExtensionKind" Value="workspace"/></Properties></Metadata><Installation><InstallationTarget Id="Microsoft.VisualStudio.Code"/></Installation><Assets><Asset Type="Microsoft.VisualStudio.Code.Manifest" Path="extension/package.json" Addressable="true"/></Assets></PackageManifest>'''
+            content_types = '''<?xml version="1.0" encoding="utf-8"?>
+<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Default Extension="json" ContentType="application/json"/><Default Extension="js" ContentType="application/javascript"/><Default Extension="vsixmanifest" ContentType="text/xml"/></Types>'''
+            with tempfile.TemporaryDirectory(dir=str(root)) as td:
+                archive = Path(td) / "mimi-publish.vsix"
+                with zipfile.ZipFile(str(archive), "w", zipfile.ZIP_DEFLATED) as z:
+                    z.writestr("[Content_Types].xml", content_types)
+                    z.writestr("extension.vsixmanifest", manifest)
+                    z.writestr("extension/package.json", self.IDE_MANIFEST)
+                    z.writestr("extension/extension.js", self.IDE_JS)
+                env = {k: os.environ[k] for k in ("PATH", "LANG", "LC_ALL", "TZ") if k in os.environ}
+                env.update(HOME=str(ide / "home"), XDG_CONFIG_HOME=str(ide / "home" / ".config"),
+                           XDG_DATA_HOME=str(ide / "home" / ".local/share"))
+                args = [exe, "--extensions-dir", str(ide / "extensions"),
+                        "--user-data-dir", str(ide / "user-data"), "--install-extension", str(archive), "--force"]
+                proc = await asyncio.create_subprocess_exec(*args, env=env, start_new_session=True,
+                        stdin=asyncio.subprocess.DEVNULL, stdout=asyncio.subprocess.DEVNULL,
+                        stderr=asyncio.subprocess.DEVNULL)
+                try:
+                    await asyncio.wait_for(proc.wait(), 90)
+                except BaseException:
+                    await self._terminate(proc)
+                    raise
+                if proc.returncode != 0:
+                    raise ValueError("code-server install exit " + str(proc.returncode))
+            self._write(marker, "1.0.0")
+            self._ide_status = "Установлен; перезагрузи окно IDE"
 
     def _root(self):
         p = self.ROOT
@@ -589,10 +792,12 @@ class GitSyncMod(loader.Module):
                 [self._input_button("✉ Email автора", "", "author_email", "Git author email (лучше noreply)")],
                 [self._cb("🔑 Проверить GitHub", "", "auth_check"),
                  self._cb("🔒 Подключение PAT", "", "auth_help")],
+                [self._cb("💻 Установить кнопку WebIDE", "", "ide_install")],
                 [self._cb("🚪 Отключить GitHub", "", "logout_confirm")],
                 [self._cb("⬅ Назад", "", "menu")]]
         return ("⚙️ <b>GitSync · Настройки</b>\n"
                 + ("🟢 PAT настроен" if self._token() else "⚪ PAT не настроен")
+                + "\nWebIDE Publish: " + html.escape(self._ide_status)
                 + "\nАвтор: " + html.escape(str(self.config["author_name"]) or "Git config")
                 + "\nEmail: " + html.escape(str(self.config["author_email"]) or "Git config"), rows)
 
@@ -753,7 +958,7 @@ class GitSyncMod(loader.Module):
                      self._input_button("📥 Clone", "", "clone", "owner/repo или HTTPS URL")])
         rows.append([self._cb("⚙ Настройки", "", "settings"), self._cb("🔄 Обновить", "", "menu", page)])
         rows.append([{"text": "✖ Закрыть", "action": "close"}])
-        return ("🐙 <b>GitSync v2.0.4</b>\n" +
+        return ("🐙 <b>GitSync v2.1.0</b>\n" +
                 ("🟢 PAT настроен" if self._token() else "⚪ PAT не настроен") +
                 "\nПроекты WebIDE: {} · {}/{}\n".format(len(projects), page+1, pages) +
                 ("Скрыто недоступных GitHub-репозиториев: {} (404)\n".format(hidden) if hidden else "") +
@@ -821,6 +1026,12 @@ class GitSyncMod(loader.Module):
                     out = "✅ Клонирован в WebIDE: <code>" + html.escape(local) + "</code>"
                     rows = self._buttons(local)
                 elif action == "settings":
+                    out, rows = self._settings()
+                elif action == "ide_install":
+                    try:
+                        await self._ide_install(force=True)
+                    except Exception as exc:
+                        self._ide_status = "Ошибка: " + (str(exc)[:180] if isinstance(exc, ValueError) else type(exc).__name__)
                     out, rows = self._settings()
                 elif action == "auth_check":
                     user = await self._api("GET", "/user")
