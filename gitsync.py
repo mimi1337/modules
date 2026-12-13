@@ -2,6 +2,9 @@
 # requires: aiohttp
 """GitSync: explicit Git operations for trusted WebIDE projects."""
 import asyncio
+import hashlib
+import secrets
+import time
 import html
 import json
 import os
@@ -21,7 +24,7 @@ from .. import loader, utils
 class GitSyncMod(loader.Module):
     """GitHub + WebIDE: clone, commit, push, pull, branches."""
     strings = {"name": "GitSync"}
-    VERSION = "1.2.0"
+    VERSION = "1.3.0"
     ROOT = Path("/data/runtime/gitsync")
     LIMIT = 2 * 1024 * 1024
     REPO = re.compile(r"[A-Za-z0-9][A-Za-z0-9-]{0,38}/[A-Za-z0-9_.-]{1,100}\Z")
@@ -42,6 +45,7 @@ class GitSyncMod(loader.Module):
         )
         self._lock = asyncio.Lock()
         self._active = None
+        self._delete_pending = {}
 
     async def client_ready(self):
         self._owner = int((await self._client.get_me()).id)
@@ -335,6 +339,8 @@ class GitSyncMod(loader.Module):
         async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=25)) as session:
             async with session.request(method, "https://api.github.com" + endpoint,
                                        json=payload, headers=headers, allow_redirects=False) as response:
+                if method == "DELETE" and response.status == 204:
+                    return None
                 if response.status not in (200, 201):
                     raise ValueError("GitHub API HTTP " + str(response.status))
                 return await response.json()
@@ -431,11 +437,60 @@ class GitSyncMod(loader.Module):
         out += "\nПоиск: <code>.gs search НАЗВАНИЕ</code>\nИмена приватных репозиториев видны участникам этого чата."
         return out, rows
 
+    async def _delete_begin(self, repo):
+        self._url(repo)
+        token = self._token()
+        if not token:
+            raise ValueError("Сначала подключи PAT")
+        data = await self._api("GET", "/repos/" + repo, token=token)
+        if not (data.get("permissions") or {}).get("admin"):
+            raise ValueError("Удаление требует admin-доступа к репозиторию")
+        full = str(data.get("full_name", ""))
+        self._url(full)
+        rid = data.get("id")
+        if full.casefold() != repo.casefold() or not isinstance(rid, int):
+            raise ValueError("Репозиторий изменился, обнови список")
+        now = time.monotonic()
+        self._delete_pending = {k: v for k, v in self._delete_pending.items() if v[3] > now}
+        if len(self._delete_pending) >= 20:
+            raise ValueError("Слишком много подтверждений, повтори через 2 минуты")
+        nonce = secrets.token_urlsafe(12)
+        self._delete_pending[nonce] = (full, rid, hashlib.sha256(token.encode()).digest(), now + 120, 1)
+        out = ("⚠️ <b>Удаление репозитория</b>\n<code>" + html.escape(full) + "</code>\n"
+               "GitHub удалит удалённый репозиторий, включая его историю, Issues и PR. "
+               "Локальная папка WebIDE не удаляется.\nПродолжить?")
+        rows = [[self._cb("Продолжить", full, "delete_confirm", nonce),
+                 self._cb("Отмена", full, "delete_cancel", nonce)]]
+        return out, rows
+
+    def _delete_check(self, repo, nonce, stage):
+        item = self._delete_pending.get(nonce)
+        if not item or item[0] != repo or item[3] <= time.monotonic() or item[4] != stage:
+            raise ValueError("Подтверждение истекло или уже использовано")
+        if item[2] != hashlib.sha256(self._token().encode()).digest():
+            self._delete_pending.pop(nonce, None)
+            raise ValueError("PAT изменился. Начни удаление заново.")
+        return item
+
+    async def _delete_finish(self, repo, nonce):
+        item = self._delete_check(repo, nonce, 2)
+        self._delete_pending.pop(nonce, None)
+        token = self._token()
+        data = await self._api("GET", "/repos/" + repo, token=token)
+        if (data.get("id") != item[1] or data.get("full_name") != repo
+                or not (data.get("permissions") or {}).get("admin")):
+            raise ValueError("Репозиторий или права изменились. Удаление отменено.")
+        result = await self._api("DELETE", "/repos/" + repo, token=token)
+        if result is not None:
+            raise ValueError("GitHub не подтвердил удаление кодом 204. Проверь репозиторий вручную.")
+        return "🗑 <b>Репозиторий удалён:</b> " + html.escape(repo) + "\nЛокальные файлы сохранены. Старый origin остаётся в локальном Git."
+
     def _remote_buttons(self, repo):
         return [[self._cb("📥 Clone", repo, "clone_confirm"),
                  {"text": "🌐 GitHub", "url": self._url(repo)[:-4]}],
                 [self._cb("🐛 Issues", repo, "remote_issues"), self._cb("🔀 Pull Requests", repo, "remote_pulls")],
                 [self._cb("📦 Releases", repo, "remote_releases"), self._cb("⚙ Actions", repo, "remote_actions")],
+                [self._cb("🗑 Удалить репозиторий", repo, "delete_begin")],
                 [self._cb("🔄 Обновить", repo, "remote_detail"), self._cb("⬅ GitHub", "", "remote_list", 1, "")]]
 
     async def _remote_detail(self, repo):
@@ -532,7 +587,7 @@ class GitSyncMod(loader.Module):
         rows.append([self._cb("☁ Репозитории GitHub", "", "remote_list", 1, "")])
         rows.append([self._cb("➕ Новый репозиторий", "", "new_help"),
                      self._cb("🔄 Обновить", "", "menu", page)])
-        return ("🐙 <b>GitSync v1.2</b>\n" +
+        return ("🐙 <b>GitSync v1.3</b>\n" +
                 ("🟢 PAT настроен" if self._token() else "⚪ PAT не настроен") +
                 "\nПроекты WebIDE: {} · {}/{}\n".format(len(projects), page+1, pages) +
                 ("Выбери проект." if projects else "Создай папку в IDE или используй .gs create NAME."), rows)
@@ -551,6 +606,26 @@ class GitSyncMod(loader.Module):
                     out, rows = await self._remote_list(extra[0] if extra else 1, extra[1] if len(extra)>1 else "")
                 elif action == "remote_detail":
                     out, rows = await self._remote_detail(name), self._remote_buttons(name)
+                elif action == "delete_begin":
+                    out, rows = await self._delete_begin(name)
+                elif action == "delete_confirm":
+                    nonce = str(extra[0])
+                    item = self._delete_check(name, nonce, 1)
+                    self._delete_pending[nonce] = item[:4] + (2,)
+                    out = ("⚠️ <b>Последнее подтверждение</b>\nУдалить с GitHub <code>" +
+                           html.escape(name) + "</code>?\nОтменить эту операцию из GitSync нельзя.")
+                    rows = [[self._cb("🗑 Удалить " + name[:45], name, "delete_do", nonce)],
+                            [self._cb("Отмена", name, "delete_cancel", nonce)]]
+                elif action == "delete_cancel":
+                    nonce = str(extra[0])
+                    item = self._delete_pending.get(nonce)
+                    if item and item[0] == name:
+                        self._delete_pending.pop(nonce, None)
+                    out, rows = "Удаление отменено.", self._remote_buttons(name)
+                elif action == "delete_do":
+                    out = await self._delete_finish(name, str(extra[0]))
+                    rows = [[self._cb("⬅ GitHub", "", "remote_list", 1, ""),
+                             self._cb("📁 Проекты", "", "menu")]]
                 elif action == "project_remote":
                     p = await self._repo(name)
                     url = await self._origin(p)
@@ -776,7 +851,7 @@ class GitSyncMod(loader.Module):
                     await self._git(p, "switch", "-c", branch) if action == "branch" else await self._git(p, "switch", "--no-guess", branch)
                     out = "✅ Ветка: " + html.escape(branch)
                 else:
-                    out = ("🐙 <b>GitSync v1.2</b>\n"
+                    out = ("🐙 <b>GitSync v1.3</b>\n"
                            "<code>.gs list</code> · <code>.gs open NAME</code>\n"
                            "<code>.gs clone owner/repo</code>\n"
                            "<code>.gs repos</code> · <code>.gs search NAME</code>\n"
