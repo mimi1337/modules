@@ -21,7 +21,7 @@ from .. import loader, utils
 class WebBuilderMod(loader.Module):
     """Private WebIDE previews and trusted web application deployments."""
     strings = {"name":"WebBuilder"}
-    VERSION = "1.2.0"
+    VERSION = "1.3.0"
     ROOT = Path("/data/runtime/webbuilder")
     MAX_RUNNING = 3
     STATIC_EXT = {".html",".htm",".css",".js",".mjs",".json",".png",".jpg",".jpeg",".gif",
@@ -31,7 +31,8 @@ class WebBuilderMod(loader.Module):
 
     def __init__(self):
         self.config=loader.ModuleConfig(
-            loader.ConfigValue("projects_dir","/data/runtime/webide/projects","Fallback projects directory when WebIDE is not loaded"),
+            loader.ConfigValue("projects_dir","/data/runtime/webide/projects","Legacy setting; WebIDE is required"),
+            loader.ConfigValue("workspace_dir","","Folder explicitly selected in WebIDE; empty = default projects directory"),
             loader.ConfigValue("python","/usr/bin/python3","Python executable for separate venv"),
         )
         self._lock=asyncio.Lock()
@@ -42,21 +43,94 @@ class WebBuilderMod(loader.Module):
     async def client_ready(self):
         self._owner=int((await self._client.get_me()).id)
 
-    def _root(self):
+    def _default_root(self):
         ide=self.lookup("WebIDE")
-        p=ide._root()/"projects" if ide else Path(str(self.config["projects_dir"])).expanduser()
-        if os.geteuid()==0 or not p.is_absolute() or not p.is_dir() or p.is_symlink():
-            raise ValueError("Нужна папка WebIDE и непривилегированный пользователь")
-        return p.resolve()
+        if not ide or not hasattr(ide,"_root"):
+            raise ValueError("Загрузи WebIDE: без него список проектов недоступен")
+        return (ide._root()/"projects").resolve()
+
+    def _checked_workspace(self,value):
+        default=self._default_root()
+        if not isinstance(value,str) or len(value)>1000:
+            raise ValueError("Некорректный путь папки IDE")
+        p=Path(value)
+        if (not p.is_absolute() or ".." in p.parts or p.is_symlink()
+                or not p.is_dir() or os.geteuid()==0):
+            raise ValueError("Нужна существующая абсолютная папка IDE без symlink")
+        q=p.resolve()
+        if q!=p or q.stat().st_uid!=os.geteuid():
+            raise ValueError("Папка должна принадлежать пользователю IDE, без symlink")
+        if q==default or default in q.parents:
+            if any(x.startswith(".") or x.lower() in self.DENY for x in q.relative_to(default).parts):
+                raise ValueError("Служебная папка не может быть сайтом")
+            return q
+        # An explicitly chosen workspace outside the default is allowed only in
+        # user data, never a broad/system directory or module-private runtime.
+        home=Path.home().resolve()
+        data=Path("/data").resolve()
+        if not ((home in q.parents or data in q.parents) and len(q.parts)>=3):
+            raise ValueError("Выбери отдельную папку проекта внутри /data или домашнего каталога")
+        protected=(default.parent,self.ROOT.resolve(),Path("/data/runtime/gitsync").resolve(),
+                   Path("/data/runtime").resolve())
+        for x in protected:
+            if q==x or q in x.parents or (x!=Path("/data/runtime").resolve() and x in q.parents):
+                raise ValueError("Служебная папка не может быть сайтом")
+        if any(x.startswith(".") or x.lower() in self.DENY for x in q.parts[1:]):
+            raise ValueError("Скрытая или служебная папка")
+        return q
+
+    def _root(self):
+        value=str(self.config["workspace_dir"]).strip()
+        return self._checked_workspace(value) if value else self._default_root()
+
+    async def _set_workspace(self,value):
+        async with self._lock:
+            p=self._checked_workspace(value)
+            try:
+                previous=self._root()
+            except (ValueError,OSError):
+                previous=None
+            if p!=previous:
+                if any(self._active(s) for s in self._sites.values()):
+                    raise ValueError("Сначала останови активные сайты в .web")
+                self._sites.clear()
+                self._plans.clear()
+            self.config["workspace_dir"]=str(p)
+            return {"root":str(p),"projects":self._names()[:300]}
+
+    def _direct_site(self,p):
+        return any(f.is_file() and not f.is_symlink() and not f.name.startswith(".")
+                   and (f.suffix.lower() in (".html",".htm") or f.name in ("package.json","app.py","main.py"))
+                   for f in p.iterdir())
 
     def _names(self):
-        return sorted(p.name for p in self._root().iterdir() if p.is_dir() and not p.is_symlink()
-                      and not p.name.startswith(".") and len(p.name)<=150 and p.name.isprintable() and "\\" not in p.name)
+        root=self._root()
+        names=[]
+        if self._direct_site(root):
+            names.append(".")
+        for p in sorted(root.iterdir(),key=lambda p:p.name.casefold()):
+            if (not p.is_dir() or p.is_symlink() or p.name.startswith(".") or
+                    p.name.lower() in self.DENY or len(p.name)>150 or
+                    not p.name.isprintable() or "\\" in p.name):
+                continue
+            if self._active(self._sites.get(p.name,{})) or self._profiles(p):
+                names.append(p.name)
+        if self._active(self._sites.get(".",{})) and "." not in names:
+            names.insert(0,".")
+        return names
 
     def _project(self,name):
-        if name not in self._names():
+        if not isinstance(name,str) or not name or len(name)>150 or not name.isprintable():
             raise ValueError("Проект не найден")
-        return self._root()/name
+        root=self._root()
+        if name==".":
+            return root
+        if name.startswith(".") or "/" in name or "\\" in name or name.lower() in self.DENY:
+            raise ValueError("Некорректный проект")
+        p=root/name
+        if not p.is_dir() or p.is_symlink() or p.resolve().parent!=root:
+            raise ValueError("Проект удалён или перемещён")
+        return p
 
     def _runtime(self,p):
         key=hashlib.sha256(str(p).encode()).hexdigest()
@@ -151,19 +225,23 @@ class WebBuilderMod(loader.Module):
         names=self._names()
         pages=max(1,(len(names)+7)//8)
         page=max(0,min(page,pages-1))
-        rows=[[self._cb(("🟢 " if self._active(self._sites.get(n,{})) else "📁 ")+n[:40],ctx,"project",n)] for n in names[page*8:(page+1)*8]]
+        rows=[[self._cb(("🟢 " if self._active(self._sites.get(n,{})) else "📁 ")+(self._root().name if n=="." else n)[:40],ctx,"project",n)] for n in names[page*8:(page+1)*8]]
         nav=[]
         if page: nav.append(self._cb("◀",ctx,"main",page-1))
         if page+1<pages: nav.append(self._cb("▶",ctx,"main",page+1))
         if nav: rows.append(nav)
         rows.append([self._cb("🔄 Обновить",ctx,"main",page),{"text":"✖ Закрыть","action":"close"}])
         count=sum(self._active(s) for s in self._sites.values())
-        return "🌐 <b>WebBuilder v1.2</b>\nПроекты: {} · {}/{}\nАктивные: {}/{}\nПроекты берутся напрямую из WebIDE. Приватный HTTPS.".format(len(names),page+1,pages,count,self.MAX_RUNNING),rows
+        rows.insert(-1,[self._cb("📂 Папка IDE",ctx,"workspace")])
+        out="🌐 <b>WebBuilder v1.3</b>\nСайты: {} · {}/{}\nАктивные: {}/{}\nПапка: <code>{}</code>".format(len(names),page+1,pages,count,self.MAX_RUNNING,html.escape(str(self._root())))
+        if not names:
+            out+="\nНет поддерживаемых сайтов. Выбери реальную папку через WebIDE."
+        return out,rows
 
     def _project_menu(self,ctx,name):
         p=self._project(name)
         s=self._sites.get(name,{})
-        out="🌐 <b>"+html.escape(name)+"</b>\n"+html.escape(s.get("state","Остановлен"))
+        out="🌐 <b>"+html.escape(p.name if name=="." else name)+"</b>\n"+html.escape(s.get("state","Остановлен"))
         if s.get("port"):
             out+="\nЛокальный порт: "+str(s["port"])
         rows=[]
@@ -430,6 +508,15 @@ class WebBuilderMod(loader.Module):
             async with self._lock:
                 if action=="main":
                     out,rows=self._main(ctx,*args)
+                elif action=="workspace":
+                    out="📂 <b>Рабочая папка IDE</b>\nВ браузерной IDE нажми <b>Website Folder</b> и выбери папку, в которой находятся сайты. Затем обнови .web.\nПо умолчанию: <code>"+html.escape(str(self._default_root()))+"</code>"
+                    rows=[[self._cb("↩ Папка по умолчанию",ctx,"workspace_reset")],[self._cb("⬅ Проекты",ctx,"main",0)]]
+                elif action=="workspace_reset":
+                    if any(self._active(s) for s in self._sites.values()):raise ValueError("Сначала останови сайты")
+                    self.config["workspace_dir"]=""
+                    self._sites.clear()
+                    self._plans.clear()
+                    out,rows=self._main(ctx,0)
                 elif action=="project":
                     out,rows=self._project_menu(ctx,*args)
                 elif action=="confirm":
