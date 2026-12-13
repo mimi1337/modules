@@ -13,7 +13,7 @@ from telethon.tl.types import KeyboardButtonCallback, KeyboardButton
 from telethon.errors import FloodWaitError, MessageNotModifiedError
 from .. import loader
 
-__version__ = (2, 4, 0)
+__version__ = (2, 4, 1)
 
 
 @loader.tds
@@ -87,53 +87,59 @@ class MiMiBFGMod(loader.Module):
 
     @classmethod
     def _clean_response(cls, text, entities=None):
-        """Keep game text, discard promotional footers and clickable links."""
-        links = [
-            (int(e.offset), int(e.offset) + int(e.length))
-            for e in (entities or [])
-            if type(e).__name__ in cls._LINK_TYPES
-        ]
-        blocks, block = [], []
-        offset = 0
+        """Filter ads without dropping linked player names or game paragraphs."""
+        # Telegram offsets are UTF-16. Player mentions are not advertising.
+        links = []
+        for entity in entities or []:
+            kind = type(entity).__name__
+            if kind == "MessageEntityTextUrl":
+                url = str(getattr(entity, "url", "") or "")
+                if not re.match(r"tg://user\?id=\d+$", url, re.I):
+                    links.append((entity.offset, entity.offset + entity.length))
+            elif kind == "MessageEntityUrl":
+                links.append((entity.offset, entity.offset + entity.length))
+
+        blocks, block, offset = [], [], 0
         for raw in str(text or "").splitlines(keepends=True):
             line = raw.rstrip("\r\n")
-            width = len(line.encode("utf-16-le")) // 2
-            end = offset + width
-            has_link = any(x < end and y > offset for x, y in links)
+            end = offset + len(line.encode("utf-16-le")) // 2
+            linked = any(x < end and y > offset for x, y in links)
             offset += len(raw.encode("utf-16-le")) // 2
             if not line.strip():
                 if block:
                     blocks.append(block)
                     block = []
                 continue
-            block.append((line, has_link or bool(cls._URL.search(line))))
+            block.append((line, linked or bool(cls._URL.search(line))))
         if block:
             blocks.append(block)
 
-        cleaned = []
+        result = []
         for index, block in enumerate(blocks):
-            # BFG often appends a separate promotional paragraph with a
-            # hidden Telegram link. Do not copy that footer into the group.
-            if (index > 0 and index == len(blocks) - 1
-                    and len(block) <= 4 and any(link for _, link in block)
-                    and not any(cls._GAME_LINE.search(line) for line, _ in block)):
+            # Strip a separate known promotional block, or a short linked
+            # footer after actual game text. Never discard the first game
+            # paragraph merely because a player name has a hyperlink.
+            promo = any(cls._PROMO.search(line) for line, _ in block)
+            game = any(cls._GAME_LINE.search(line) for line, _ in block)
+            if not game and (promo and len(block) <= 4):
+                # Mixed single paragraphs can contain both result and ad.
+                # Only discard the whole paragraph if the first line is an ad.
+                if cls._PROMO.search(block[0][0]):
+                    continue
+            if (result and index == len(blocks) - 1 and len(block) <= 2
+                    and not game and all(link or cls._PROMO.search(line)
+                                         for line, link in block)):
                 continue
             kept = []
             for line, linked in block:
                 if cls._PROMO.search(line):
                     continue
-                # Isolated linked last line may be an unrecognized ad.
-                if (linked and index == len(blocks) - 1
-                        and len(block) > 1 and line == block[-1][0]
-                        and not cls._GAME_LINE.search(line)):
-                    continue
-                line = cls._URL.sub("", line)
-                line = cls._MENTION.sub("", line).strip()
-                if line and any(char.isalnum() for char in line):
+                line = cls._MENTION.sub("", cls._URL.sub("", line)).strip()
+                if line:
                     kept.append(line)
             if kept:
-                cleaned.append("\n".join(kept))
-        return "\n\n".join(cleaned)
+                result.append("\n".join(kept))
+        return "\n\n".join(result).strip()
 
     async def _reply(self, origin, text):
         if self._closing:
@@ -194,8 +200,22 @@ class MiMiBFGMod(loader.Module):
         return rows
 
     def _game_text(self, response):
-        return (self._clean_response(response.raw_text, response.entities)
-                or "BFG не прислал игрового текста без ссылок и рекламы.")
+        raw = response.raw_text or getattr(response, "message", "") or ""
+        text = self._clean_response(raw, response.entities)
+        if text:
+            return text
+        if self._markup(response, self._generation):
+            return "Выбери игровое действие:"
+        if raw.strip():
+            return "Получен ответ с рекламой или ссылками. Игровой текст не найден."
+        if response.media:
+            return "BFG прислал медиа без текста. Открой личку бота для просмотра."
+        return "BFG прислал пустое сообщение."
+
+    def _has_game_response(self, response):
+        raw = response.raw_text or getattr(response, "message", "") or ""
+        return bool(self._clean_response(raw, response.entities)
+                    or self._markup(response, self._generation))
 
     @staticmethod
     def _inline_text(text):
@@ -215,7 +235,28 @@ class MiMiBFGMod(loader.Module):
         async with self._client.conversation(bot, timeout=25, total_timeout=35,
                                              exclusive=True) as conv:
             sent = await conv.send_message(command, parse_mode=None)
-            return await conv.get_response(sent)
+            response = await conv.get_response(sent)
+            if self._has_game_response(response):
+                return response
+            # Some commands first send an ad, an empty placeholder or media.
+            # Wait for the actual result without sending the command twice.
+            deadline = time.monotonic() + 6
+            for _ in range(4):
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    break
+                try:
+                    updated = await asyncio.wait_for(
+                        conv.get_response(sent), timeout=remaining
+                    )
+                except asyncio.TimeoutError:
+                    break
+                response = updated
+                if self._has_game_response(response):
+                    return response
+            # The bot may edit its original placeholder instead of replying.
+            updated = await self._client.get_messages(bot, ids=response.id)
+            return updated or response
 
     async def _send(self, origin, bot, command):
         self._generation += 1
