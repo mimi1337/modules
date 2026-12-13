@@ -2,7 +2,7 @@
   "name": "mimi-github-publish",
   "displayName": "MiMi WebIDE Tools",
   "description": "Publish WebIDE projects using local GitSync",
-  "version": "1.2.0",
+  "version": "1.3.0",
   "publisher": "mimi",
   "engines": {
     "vscode": "^1.74.0"
@@ -19,7 +19,8 @@
     "onCommand:mimi.publish",
     "onCommand:mimi.release",
     "onCommand:mimi.preview",
-    "onCommand:mimi.previewStop"
+    "onCommand:mimi.previewStop",
+    "onCommand:mimi.webFolder"
   ],
   "capabilities": {
     "untrustedWorkspaces": {
@@ -46,6 +47,11 @@
       {
         "command": "mimi.previewStop",
         "title": "MiMi: Stop Website Preview"
+      },
+      {
+        "command": "mimi.webFolder",
+        "title": "MiMi: Website Folder",
+        "icon": "$(folder-opened)"
       }
     ],
     "menus": {
