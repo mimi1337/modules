@@ -451,6 +451,9 @@ class GitSyncMod(loader.Module):
         return p.read_text(encoding="utf-8").strip()
 
     def _projects(self):
+        ide = self.lookup("WebIDE")
+        if ide:
+            return (ide._root() / "projects").resolve()
         p = Path(str(self.config["projects_dir"])).expanduser()
         if not p.is_absolute():
             raise ValueError("projects_dir должен быть абсолютным")
