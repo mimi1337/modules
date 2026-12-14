@@ -24,7 +24,7 @@ except ImportError:
     from telethon import functions, types, utils as tg_utils
 from .. import loader, utils
 
-__version__ = (1, 0, 1)
+__version__ = (1, 0, 2)
 
 
 @loader.tds
@@ -120,8 +120,8 @@ class MiMiBackupAllMod(loader.Module):
                 return cls(**{arg: entity}, **kwargs)
         raise ValueError("Версия Telegram-библиотеки не поддерживает топики.")
 
-    async def _forum(self):
-        peer = self.get("backup_chat", 0)
+    async def _forum(self, peer_override=None):
+        peer = peer_override or self.get("backup_chat", 0)
         if not peer:
             result = await self._client(functions.channels.CreateChannelRequest(
                 title="MiMi Hikka Backups",
@@ -151,6 +151,8 @@ class MiMiBackupAllMod(loader.Module):
                 or getattr(full.full_chat, "participants_count", None) != 1):
             raise ValueError("Группа бэкапов должна быть приватной, только с твоим аккаунтом.")
         if not getattr(entity, "forum", False):
+            if peer_override:
+                raise ValueError("У выбранной группы должны быть включены темы.")
             await self._client(functions.channels.ToggleForumRequest(channel=entity, enabled=True))
         # Query by title to recover cleanly if creation succeeded before a restart.
         result = await self._client(self._forum_request(
@@ -182,6 +184,8 @@ class MiMiBackupAllMod(loader.Module):
                                  and not getattr(t, "closed", False)), None)
             if not topic_id:
                 raise ValueError("Не удалось получить ID топика Backups.")
+        self.set("backup_chat", tg_utils.get_peer_id(entity))
+        self.set("prefer_saved", False)
         return entity, int(topic_id)
 
     @staticmethod
@@ -292,7 +296,7 @@ class MiMiBackupAllMod(loader.Module):
 
     @loader.owner
     async def backupallcmd(self, message):
-        """Создать полный .backup в приватном топике Backups."""
+        """[saved|forum|-100ID] — полный .backup в Backups или Избранном."""
         if message.chat_id != self._owner:
             return await utils.answer(message, "🔒 Запусти .backupall в Избранном.")
         if self._lock.locked():
@@ -303,8 +307,21 @@ class MiMiBackupAllMod(loader.Module):
                 await utils.answer(message, "📦 Собираю резервную копию Hikka…")
                 stage = "ключ шифрования"
                 cipher = self._key(create=True)
-                stage = "приватный топик"
-                entity, topic_id = await self._forum()
+                stage = "место сохранения"
+                arg = (utils.get_args_raw(message) or "").strip().lower()
+                if arg not in ("", "saved", "forum") and not re.fullmatch(r"-100[0-9]+", arg):
+                    raise ValueError("Используй .backupall [saved|forum|-100ID]")
+                entity, topic_id, fallback = "me", None, False
+                if arg == "saved":
+                    self.set("prefer_saved", True)
+                elif arg or not self.get("prefer_saved", False):
+                    try:
+                        entity, topic_id = await self._forum(int(arg) if arg.startswith("-100") else None)
+                    except Exception as exc:
+                        if type(exc).__name__ != "ChannelsTooMuchError":
+                            raise
+                        self.set("prefer_saved", True)
+                        fallback = True
                 stage = "база и модули"
                 snapshot = self._snapshot()
                 stage = "pip и архив"
@@ -322,18 +339,25 @@ class MiMiBackupAllMod(loader.Module):
                     "Размер: {:.2f} МиБ"
                 ).format(count, missing, len(encrypted) / 1048576)
                 stage = "отправка файла"
+                kwargs = {"reply_to": topic_id} if topic_id is not None else {}
                 sent = await self._client.send_file(
                     entity, data, caption=caption, force_document=True,
-                    reply_to=topic_id, parse_mode=None, silent=True,
+                    parse_mode=None, silent=True, **kwargs,
                 )
-                link = "https://t.me/c/{}/{}/{}".format(entity.id, topic_id, sent.id)
+                if topic_id is not None:
+                    link = "https://t.me/c/{}/{}/{}".format(entity.id, topic_id, sent.id)
+                    destination = "<a href='{}'>Backups</a>".format(link)
+                else:
+                    destination = "Избранное"
+                warning = ("\n⚠️ Telegram: лимит каналов. Использовано Избранное."
+                           if fallback else "")
                 await utils.answer(message, (
                     "✅ <b>Бэкап сохранён</b>\n"
-                    "📁 <a href='{}'>Backups</a>\n"
+                    "📁 {}\n"
                     "📦 {:.2f} МиБ · {} исходников\n"
                     "⚠️ Недоступно исходников: {}\n"
-                    "🔑 <code>.backupkey</code> — путь к ключу"
-                ).format(link, len(encrypted) / 1048576, count, missing))
+                    "🔑 <code>.backupkey</code> — путь к ключу{}"
+                ).format(destination, len(encrypted) / 1048576, count, missing, warning))
             except ValueError as exc:
                 await utils.answer(message, "❌ " + html.escape(stage + ": " + str(exc)))
             except OSError as exc:
