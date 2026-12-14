@@ -1,0 +1,346 @@
+# meta developer: @hardst1ly
+# scope: hikka_only
+# requires: cryptography
+"""MiMi BackupAll: encrypted full Hikka snapshots in a private forum."""
+import asyncio
+import hashlib
+import html
+import io
+import json
+import os
+import re
+import secrets
+import subprocess
+import sys
+import time
+import zipfile
+from datetime import datetime, timezone
+from pathlib import Path
+
+from cryptography.fernet import Fernet, InvalidToken
+try:
+    from hikkatl import functions, types, utils as tg_utils
+except ImportError:
+    from telethon import functions, types, utils as tg_utils
+from .. import loader, utils
+
+__version__ = (1, 0, 0)
+
+
+@loader.tds
+class MiMiBackupAllMod(loader.Module):
+    """Полный зашифрованный бэкап Hikka в топик Backups."""
+    strings = {"name": "MiMiBackupAll"}
+    MAGIC = b"MIMIBACKUP1\n"
+    LIMIT = 64 * 1024 * 1024
+
+    def __init__(self):
+        self._lock = asyncio.Lock()
+
+    async def client_ready(self):
+        self._owner = int((await self._client.get_me()).id)
+        self._root = Path(loader.LOADED_MODULES_DIR).resolve().parent / "mimi_backup_keys" / str(self._owner)
+
+    def _key(self, create=False):
+        path = self._root / "backup.key"
+        if not path.is_file():
+            if not create or self.get("key_created", False):
+                raise ValueError("Ключ отсутствует. Верни старый backup.key; новый не создаётся автоматически.")
+            self._root.mkdir(parents=True, exist_ok=True, mode=0o700)
+            fd = os.open(str(path), os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+            with os.fdopen(fd, "wb") as file:
+                file.write(Fernet.generate_key())
+            self.set("key_created", True)
+        if path.is_symlink():
+            raise ValueError("Ключ не должен быть символической ссылкой.")
+        return Fernet(path.read_bytes())
+
+    @staticmethod
+    def _forum_request(name, entity, **kwargs):
+        # Older MTProto layers use channels, newer layers use messages.
+        for namespace, arg in ((functions.channels, "channel"), (functions.messages, "peer")):
+            cls = getattr(namespace, name, None)
+            if cls is not None:
+                return cls(**{arg: entity}, **kwargs)
+        raise ValueError("Версия Telegram-библиотеки не поддерживает топики.")
+
+    async def _forum(self):
+        peer = self.get("backup_chat", 0)
+        if not peer:
+            result = await self._client(functions.channels.CreateChannelRequest(
+                title="MiMi Hikka Backups",
+                about="Личные зашифрованные резервные копии",
+                megagroup=True, broadcast=False,
+            ))
+            entity = next(c for c in result.chats if isinstance(c, types.Channel))
+            peer = tg_utils.get_peer_id(entity)
+            self.set("backup_chat", peer)
+        else:
+            try:
+                entity = await self._client.get_entity(int(peer))
+            except ValueError:
+                entity = None
+                async for dialog in self._client.iter_dialogs():
+                    if dialog.id == int(peer):
+                        entity = dialog.entity
+                        break
+                if entity is None:
+                    raise ValueError("Приватная группа бэкапов не найдена.")
+        full = await self._client(functions.channels.GetFullChannelRequest(entity))
+        entity = next((c for c in full.chats
+                       if isinstance(c, types.Channel) and c.id == entity.id), entity)
+        if (not entity.megagroup or not entity.creator
+                or getattr(entity, "username", None)
+                or any(getattr(u, "active", False) for u in (getattr(entity, "usernames", None) or []))
+                or getattr(full.full_chat, "participants_count", None) != 1):
+            raise ValueError("Группа бэкапов должна быть приватной, только с твоим аккаунтом.")
+        if not getattr(entity, "forum", False):
+            await self._client(functions.channels.ToggleForumRequest(channel=entity, enabled=True))
+        # Query by title to recover cleanly if creation succeeded before a restart.
+        result = await self._client(self._forum_request(
+            "GetForumTopicsRequest", entity, q="Backups",
+            offset_date=None, offset_id=0, offset_topic=0, limit=50,
+        ))
+        topic = next((t for t in result.topics
+                      if getattr(t, "title", None) == "Backups" and not getattr(t, "closed", False)), None)
+        if topic:
+            topic_id = topic.id
+        else:
+            result = await self._client(self._forum_request(
+                "CreateForumTopicRequest", entity, title="Backups",
+                random_id=secrets.randbits(63),
+            ))
+            topic_id = None
+            for update in getattr(result, "updates", []):
+                msg = getattr(update, "message", None)
+                if isinstance(getattr(msg, "action", None), types.MessageActionTopicCreate):
+                    topic_id = msg.id
+                    break
+            if not topic_id:
+                result = await self._client(self._forum_request(
+                    "GetForumTopicsRequest", entity, q="Backups",
+                    offset_date=None, offset_id=0, offset_topic=0, limit=50,
+                ))
+                topic_id = next((t.id for t in result.topics
+                                 if getattr(t, "title", None) == "Backups"
+                                 and not getattr(t, "closed", False)), None)
+            if not topic_id:
+                raise ValueError("Не удалось получить ID топика Backups.")
+        return entity, int(topic_id)
+
+    @staticmethod
+    def _json(data):
+        return json.dumps(data, ensure_ascii=False, indent=2).encode("utf-8")
+
+    def _snapshot(self):
+        # Called on the event loop: copy the live DB and module references
+        # before running slow pip/archive operations in an executor.
+        items = {"database.json": self._json(dict(self._db))}
+        try:
+            urls = self.lookup("Loader").get("loaded_modules", {})
+        except Exception:
+            urls = {}
+        items["db_mods.json"] = self._json(urls)
+        modules, missing, external = [], [], set()
+        root = Path(loader.LOADED_MODULES_DIR)
+        for mod in list(self.allmodules.modules):
+            name = mod.__class__.__name__
+            if not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", name):
+                missing.append(name)
+                continue
+            origin = str(getattr(mod, "__origin__", "") or "")
+            core = origin.startswith("<core")
+            folder = "core" if core else "modules"
+            filename = name + ".py" if core else "{}_{}.py".format(name, self._owner)
+            archive_name = folder + "/" + filename
+            source = None
+            saved = root / filename
+            if not core and saved.is_file() and not saved.is_symlink():
+                if saved.stat().st_size <= 4 * 1024 * 1024:
+                    source = saved.read_bytes()
+            if source is None:
+                pymod = sys.modules.get(mod.__class__.__module__)
+                source_loader = getattr(pymod, "__loader__", None)
+                getter = getattr(source_loader, "get_source", None)
+                if getter:
+                    try:
+                        value = getter(pymod.__name__)
+                        if isinstance(value, str):
+                            source = value.encode("utf-8")
+                        elif isinstance(value, bytes):
+                            source = value
+                    except Exception:
+                        pass
+            if source and len(source) <= 4 * 1024 * 1024:
+                items[archive_name] = source
+                modules.append({"name": name, "path": archive_name, "origin": origin, "core": core})
+                if not core:
+                    external.add(filename)
+            else:
+                missing.append(name)
+        # Also keep saved but currently unloaded local modules of this account.
+        for path in sorted(root.glob("*_{}.py".format(self._owner))):
+            if path.name in external or path.is_symlink() or not path.is_file():
+                continue
+            if path.stat().st_size > 4 * 1024 * 1024:
+                missing.append(path.name)
+                continue
+            items["modules/" + path.name] = path.read_bytes()
+            modules.append({"name": path.stem, "path": "modules/" + path.name,
+                            "origin": "local", "core": False})
+        return items, modules, missing
+
+    @classmethod
+    def _package(cls, snapshot, cipher, owner):
+        items, modules, missing = snapshot
+        proc = subprocess.run(
+            [sys.executable, "-m", "pip", "freeze", "--all"],
+            stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+            timeout=90, check=False,
+        )
+        if proc.returncode:
+            raise ValueError("pip freeze завершился ошибкой. Неполный архив не отправлен.")
+        items["requirements.txt"] = proc.stdout
+        # A standard Hikka module backup for convenient manual restoration.
+        modzip = io.BytesIO()
+        with zipfile.ZipFile(modzip, "w", zipfile.ZIP_DEFLATED) as archive:
+            archive.writestr("db_mods.json", items["db_mods.json"])
+            for name, value in items.items():
+                if name.startswith("modules/"):
+                    archive.writestr(name.split("/", 1)[1], value)
+        items["mods.zip"] = modzip.getvalue()
+        if sum(len(value) for value in items.values()) > cls.LIMIT:
+            raise ValueError("Бэкап превышает лимит 64 МиБ.")
+        manifest = {
+            "format": 1, "owner": owner,
+            "created_utc": datetime.now(timezone.utc).isoformat(),
+            "python": sys.version, "modules": modules,
+            "missing_sources": missing,
+            "files": {name: hashlib.sha256(value).hexdigest() for name, value in items.items()},
+        }
+        buf = io.BytesIO()
+        with zipfile.ZipFile(buf, "w", zipfile.ZIP_DEFLATED) as archive:
+            for name, value in items.items():
+                archive.writestr(name, value)
+            archive.writestr("manifest.json", cls._json(manifest))
+        encrypted = cls.MAGIC + cipher.encrypt(buf.getvalue())
+        return encrypted, manifest
+
+    @loader.owner
+    async def backupallcmd(self, message):
+        """Создать полный .backup в приватном топике Backups."""
+        if message.chat_id != self._owner:
+            return await utils.answer(message, "🔒 Запусти .backupall в Избранном.")
+        if self._lock.locked():
+            return await utils.answer(message, "Резервное копирование уже выполняется.")
+        async with self._lock:
+            try:
+                await utils.answer(message, "📦 Собираю резервную копию Hikka…")
+                cipher = self._key(create=True)
+                entity, topic_id = await self._forum()
+                snapshot = self._snapshot()
+                encrypted, manifest = await asyncio.get_running_loop().run_in_executor(
+                    None, self._package, snapshot, cipher, self._owner,
+                )
+                data = io.BytesIO(encrypted)
+                data.name = datetime.now(timezone.utc).strftime("hikka-%Y%m%d-%H%M%S.backup")
+                count = len(manifest["modules"])
+                missing = len(manifest["missing_sources"])
+                caption = (
+                    "🔐 MiMi BackupAll\n"
+                    "База + модули + pip\n"
+                    "Исходники: {} | Недоступно: {}\n"
+                    "Размер: {:.2f} МиБ"
+                ).format(count, missing, len(encrypted) / 1048576)
+                sent = await self._client.send_file(
+                    entity, data, caption=caption, force_document=True,
+                    reply_to=topic_id, parse_mode=None, silent=True,
+                )
+                link = "https://t.me/c/{}/{}/{}".format(entity.id, topic_id, sent.id)
+                await utils.answer(message, (
+                    "✅ <b>Бэкап сохранён</b>\n"
+                    "📁 <a href='{}'>Backups</a>\n"
+                    "📦 {:.2f} МиБ · {} исходников\n"
+                    "⚠️ Недоступно исходников: {}\n"
+                    "🔑 <code>.backupkey</code> — путь к ключу"
+                ).format(link, len(encrypted) / 1048576, count, missing))
+            except ValueError as exc:
+                await utils.answer(message, "❌ " + html.escape(str(exc)))
+            except Exception as exc:
+                await utils.answer(message, "❌ BackupAll: " + html.escape(type(exc).__name__))
+
+    @loader.owner
+    async def backupkeycmd(self, message):
+        """Путь к локальному ключу (сохрани его отдельно)."""
+        if message.chat_id != self._owner:
+            return await utils.answer(message, "🔒 Только в Избранном.")
+        await utils.answer(message, (
+            "🔑 <b>Ключ шифрования</b>\n<code>{}</code>\n\n"
+            "Скопируй файл через SFTP на отдельный защищённый носитель. "
+            "Без этого файла расшифровать .backup нельзя."
+        ).format(html.escape(str(self._root / "backup.key"))))
+
+    @classmethod
+    def _unpack(cls, raw, cipher, root, owner):
+        if not raw.startswith(cls.MAGIC):
+            raise ValueError("Неверный формат .backup.")
+        try:
+            plain = cipher.decrypt(raw[len(cls.MAGIC):])
+        except InvalidToken:
+            raise ValueError("Неверный ключ или повреждённый архив.")
+        with zipfile.ZipFile(io.BytesIO(plain)) as archive:
+            entries = archive.infolist()
+            names = [entry.filename for entry in entries]
+            if (len(names) != len(set(names)) or len(names) > 10000
+                    or sum(e.file_size for e in entries) > cls.LIMIT + 8 * 1024 * 1024):
+                raise ValueError("Некорректный или слишком большой архив.")
+            manifest = json.loads(archive.read("manifest.json"))
+            if manifest.get("format") != 1 or manifest.get("owner") != owner:
+                raise ValueError("Архив другого аккаунта или формата.")
+            expected = manifest["files"]
+            if set(expected) != set(names) - {"manifest.json"}:
+                raise ValueError("Неполный архив.")
+            if not {"database.json", "mods.zip", "requirements.txt"} <= set(expected):
+                raise ValueError("Нет обязательных файлов.")
+            for name, digest in expected.items():
+                if not re.fullmatch(r"(?:database\.json|db_mods\.json|requirements\.txt|mods\.zip|(?:core|modules)/[A-Za-z0-9_]+\.py)", name):
+                    raise ValueError("Недопустимый путь в архиве.")
+                if hashlib.sha256(archive.read(name)).hexdigest() != digest:
+                    raise ValueError("Контрольная сумма не совпадает.")
+            folder = root / ("recovery-" + str(time.time_ns()))
+            folder.mkdir(parents=True, mode=0o700, exist_ok=False)
+            for name in names:
+                destination = folder / name
+                destination.parent.mkdir(mode=0o700, exist_ok=True)
+                fd = os.open(str(destination), os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+                with os.fdopen(fd, "wb") as file:
+                    file.write(archive.read(name))
+        return folder
+
+    @loader.owner
+    async def backupunpackcmd(self, message):
+        """Ответом на .backup в Избранном — проверить и распаковать на сервере."""
+        if message.chat_id != self._owner:
+            return await utils.answer(message, "🔒 Только в Избранном.")
+        try:
+            reply = await message.get_reply_message()
+            file = getattr(reply, "file", None)
+            if not file or not (file.name or "").endswith(".backup"):
+                raise ValueError("Ответь на файл .backup в Избранном.")
+            if not file.size or file.size > self.LIMIT * 2:
+                raise ValueError("Недопустимый размер архива.")
+            cipher = self._key()
+            raw = await reply.download_media(bytes)
+            if not raw or len(raw) > self.LIMIT * 2:
+                raise ValueError("Не удалось скачать архив.")
+            folder = await asyncio.get_running_loop().run_in_executor(
+                None, self._unpack, raw, cipher, self._root, self._owner,
+            )
+            await utils.answer(message, (
+                "✅ Архив проверен и распакован:\n<code>{}</code>\n"
+                "Текущие настройки и пакеты не изменены."
+            ).format(html.escape(str(folder))))
+        except ValueError as exc:
+            await utils.answer(message, "❌ " + html.escape(str(exc)))
+        except Exception as exc:
+            await utils.answer(message, "❌ BackupAll: " + html.escape(type(exc).__name__))
