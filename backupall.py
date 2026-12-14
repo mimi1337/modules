@@ -24,7 +24,7 @@ except ImportError:
     from telethon import functions, types, utils as tg_utils
 from .. import loader, utils
 
-__version__ = (1, 0, 2)
+__version__ = (1, 1, 0)
 
 
 @loader.tds
@@ -294,9 +294,101 @@ class MiMiBackupAllMod(loader.Module):
         encrypted = cls.MAGIC + cipher.encrypt(buf.getvalue())
         return encrypted, manifest
 
+    @classmethod
+    def _package_heroku(cls, snapshot, owner):
+        """Native Heroku ZIP layout; intentionally not Fernet encrypted."""
+        items, modules, missing = snapshot
+        original = json.loads(items["database.json"])
+        db = {}
+        excluded = {"hikka.inline", "heroku.inline", "MiMiBackupAllMod", "MiMiBackupAll"}
+        for key, value in original.items():
+            if key in excluded:
+                continue
+            target = "heroku." + key[6:] if key.startswith("hikka.") else key
+            if target in db:
+                raise ValueError("Конфликт разделов базы: " + target)
+            db[target] = value
+        # Heroku needs to initialize its own inline bot and service chat.
+        # Retain normal module settings; do not migrate backup destinations.
+        for name in ("HikkaBackupMod", "HerokuBackupMod"):
+            db.pop(name, None)
+
+        urls = json.loads(items["db_mods.json"])
+        if not isinstance(urls, dict):
+            raise ValueError("Некорректный список модулей.")
+        skip = {"MiMiBackupAllMod", "MiMiBackupAll"}
+        urls = {k: v for k, v in urls.items() if k not in skip}
+        modzip = io.BytesIO()
+        count = 0
+        with zipfile.ZipFile(modzip, "w", zipfile.ZIP_DEFLATED) as z:
+            z.writestr("db_mods.json", cls._json(urls))
+            for name, source in items.items():
+                if not name.startswith("modules/"):
+                    continue
+                filename = name.split("/", 1)[1]
+                if filename in {"{}_{}.py".format(k, owner) for k in skip}:
+                    continue
+                z.writestr(filename, source)
+                count += 1
+
+        proc = subprocess.run(
+            [sys.executable, "-m", "pip", "freeze", "--all"],
+            stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+            timeout=90, check=False,
+        )
+        if proc.returncode:
+            raise ValueError("pip freeze завершился ошибкой.")
+        db_bytes = cls._json(db)
+        mod_bytes = modzip.getvalue()
+        if len(db_bytes) + len(mod_bytes) + len(proc.stdout) > cls.LIMIT:
+            raise ValueError("Бэкап превышает 64 МиБ.")
+        buf = io.BytesIO()
+        with zipfile.ZipFile(buf, "w", zipfile.ZIP_DEFLATED) as archive:
+            archive.writestr("db.json", db_bytes)
+            archive.writestr("mods.zip", mod_bytes)
+            archive.writestr("requirements.txt", proc.stdout)
+            archive.writestr("migration.json", cls._json({
+                "source": "Hikka", "target": "Heroku", "owner": owner,
+                "missing_sources": missing,
+                "external_sources": count,
+                "inline_settings_excluded": True,
+                "warning": "Native restoreall does not install requirements.txt",
+            }))
+        # Check the exact layout read by Heroku's restoreall command.
+        with zipfile.ZipFile(io.BytesIO(buf.getvalue())) as z:
+            if z.testzip() is not None:
+                raise ValueError("Ошибка проверки архива.")
+            with zipfile.ZipFile(io.BytesIO(z.read("mods.zip"))) as inner:
+                if inner.testzip() is not None:
+                    raise ValueError("Ошибка проверки архива модулей.")
+        return buf.getvalue(), count, len(missing)
+
+    async def _export_heroku(self, message):
+        await utils.answer(message, "📦 Создаю архив для Heroku…")
+        snapshot = self._snapshot()
+        raw, count, missing = await asyncio.get_running_loop().run_in_executor(
+            None, self._package_heroku, snapshot, self._owner,
+        )
+        data = io.BytesIO(raw)
+        data.name = datetime.now(timezone.utc).strftime("heroku-%Y%m%d-%H%M%S.backup")
+        await self._client.send_file(
+            "me", data, force_document=True, parse_mode=None, silent=True,
+            caption=("Heroku migration\n"
+                     "Исходников: {} | Недоступно: {}\n"
+                     "В Heroku ответь .restoreall\n"
+                     "⚠ Архив НЕ зашифрован. Не пересылай другим."
+                     ).format(count, missing),
+        )
+        await utils.answer(message, (
+            "✅ <b>Heroku-архив в Избранном.</b>\n"
+            "Ответь на него командой <code>.restoreall</code> в Heroku.\n"
+            "⚠️ База заменяется полностью; зависимости устанавливаются отдельно.\n"
+            "Архив не зашифрован."
+        ))
+
     @loader.owner
     async def backupallcmd(self, message):
-        """[saved|forum|-100ID] — полный .backup в Backups или Избранном."""
+        """[heroku|saved|forum|-100ID] — полный бэкап или экспорт в Heroku."""
         if message.chat_id != self._owner:
             return await utils.answer(message, "🔒 Запусти .backupall в Избранном.")
         if self._lock.locked():
@@ -304,13 +396,16 @@ class MiMiBackupAllMod(loader.Module):
         async with self._lock:
             stage = "начало"
             try:
+                arg = (utils.get_args_raw(message) or "").strip().lower()
+                if arg == "heroku":
+                    stage = "экспорт Heroku"
+                    return await self._export_heroku(message)
                 await utils.answer(message, "📦 Собираю резервную копию Hikka…")
                 stage = "ключ шифрования"
                 cipher = self._key(create=True)
                 stage = "место сохранения"
-                arg = (utils.get_args_raw(message) or "").strip().lower()
                 if arg not in ("", "saved", "forum") and not re.fullmatch(r"-100[0-9]+", arg):
-                    raise ValueError("Используй .backupall [saved|forum|-100ID]")
+                    raise ValueError("Используй .backupall [heroku|saved|forum|-100ID]")
                 entity, topic_id, fallback = "me", None, False
                 if arg == "saved":
                     self.set("prefer_saved", True)
