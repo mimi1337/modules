@@ -24,7 +24,7 @@ except ImportError:
     from telethon import functions, types, utils as tg_utils
 from .. import loader, utils
 
-__version__ = (1, 0, 0)
+__version__ = (1, 0, 1)
 
 
 @loader.tds
@@ -39,21 +39,77 @@ class MiMiBackupAllMod(loader.Module):
 
     async def client_ready(self):
         self._owner = int((await self._client.get_me()).id)
-        self._root = Path(loader.LOADED_MODULES_DIR).resolve().parent / "mimi_backup_keys" / str(self._owner)
+        self._legacy_root = Path(loader.LOADED_MODULES_DIR).resolve().parent / "mimi_backup_keys" / str(self._owner)
+        self._root = self._legacy_root
+
+    def _roots(self):
+        saved = self.get("key_root", "")
+        roots = []
+        if saved:
+            roots.append(Path(saved))
+        roots.extend([
+            self._legacy_root,
+            Path("/data") / "mimi_backup_keys" / str(self._owner),
+            Path.home() / ".local" / "share" / "mimi_backup_keys" / str(self._owner),
+            Path(loader.LOADED_MODULES_DIR) / ".mimi_backup_keys" / str(self._owner),
+        ])
+        return list(dict.fromkeys(roots))
 
     def _key(self, create=False):
-        path = self._root / "backup.key"
-        if not path.is_file():
-            if not create or self.get("key_created", False):
-                raise ValueError("Ключ отсутствует. Верни старый backup.key; новый не создаётся автоматически.")
-            self._root.mkdir(parents=True, exist_ok=True, mode=0o700)
-            fd = os.open(str(path), os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
-            with os.fdopen(fd, "wb") as file:
-                file.write(Fernet.generate_key())
+        roots = self._roots()
+        errors = []
+        # Always recover an existing key before attempting a new location.
+        for root in roots:
+            path = root / "backup.key"
+            try:
+                if path.is_symlink():
+                    raise ValueError("Ключ не должен быть символической ссылкой.")
+                raw = path.read_bytes()
+            except FileNotFoundError:
+                continue
+            except OSError as exc:
+                errors.append("{}: {}".format(path, exc.strerror or type(exc).__name__))
+                continue
+            cipher = Fernet(raw)
+            self._root = root
+            self.set("key_root", str(root))
             self.set("key_created", True)
-        if path.is_symlink():
-            raise ValueError("Ключ не должен быть символической ссылкой.")
-        return Fernet(path.read_bytes())
+            return cipher
+        if not create or self.get("key_created", False):
+            raise ValueError("Старый ключ недоступен. Новый не создаю: " + "; ".join(errors or ["backup.key не найден"]))
+        # Don't replace a potentially existing but unreadable key.
+        if any((root / "backup.key").exists() for root in roots):
+            raise ValueError("Существующий ключ недоступен. Проверь права файла.")
+        for root in roots:
+            path = root / "backup.key"
+            try:
+                # Do not create directories outside the app or user data.
+                if str(root).startswith("/data/"):
+                    if not Path("/data").is_dir():
+                        continue
+                root.mkdir(parents=True, exist_ok=True, mode=0o700)
+                if root.is_symlink() or root.stat().st_uid != os.getuid():
+                    raise PermissionError("Каталог не принадлежит текущему пользователю")
+                os.chmod(str(root), 0o700)
+                key = Fernet.generate_key()
+                fd = os.open(str(path), os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+                with os.fdopen(fd, "wb") as file:
+                    file.write(key)
+                    file.flush()
+                    os.fsync(file.fileno())
+                self._root = root
+                self.set("key_root", str(root))
+                self.set("key_created", True)
+                return Fernet(key)
+            except FileExistsError:
+                raise ValueError("Ключ уже существует. Повтори команду.")
+            except OSError as exc:
+                errors.append("{}: {}".format(path, exc.strerror or type(exc).__name__))
+                # If a key was created but writing failed, never silently
+                # generate a second key in a different directory.
+                if path.exists():
+                    raise ValueError("Не удалось записать ключ: " + str(path))
+        raise ValueError("Нет доступного каталога для ключа: " + "; ".join(errors))
 
     @staticmethod
     def _forum_request(name, entity, **kwargs):
@@ -155,9 +211,13 @@ class MiMiBackupAllMod(loader.Module):
             archive_name = folder + "/" + filename
             source = None
             saved = root / filename
-            if not core and saved.is_file() and not saved.is_symlink():
-                if saved.stat().st_size <= 4 * 1024 * 1024:
-                    source = saved.read_bytes()
+            try:
+                if not core and saved.is_file() and not saved.is_symlink():
+                    if saved.stat().st_size <= 4 * 1024 * 1024:
+                        source = saved.read_bytes()
+            except OSError:
+                # Try the in-memory source loader instead.
+                pass
             if source is None:
                 pymod = sys.modules.get(mod.__class__.__module__)
                 source_loader = getattr(pymod, "__loader__", None)
@@ -182,10 +242,14 @@ class MiMiBackupAllMod(loader.Module):
         for path in sorted(root.glob("*_{}.py".format(self._owner))):
             if path.name in external or path.is_symlink() or not path.is_file():
                 continue
-            if path.stat().st_size > 4 * 1024 * 1024:
+            try:
+                if path.stat().st_size > 4 * 1024 * 1024:
+                    missing.append(path.name)
+                    continue
+                items["modules/" + path.name] = path.read_bytes()
+            except OSError:
                 missing.append(path.name)
                 continue
-            items["modules/" + path.name] = path.read_bytes()
             modules.append({"name": path.stem, "path": "modules/" + path.name,
                             "origin": "local", "core": False})
         return items, modules, missing
@@ -234,11 +298,16 @@ class MiMiBackupAllMod(loader.Module):
         if self._lock.locked():
             return await utils.answer(message, "Резервное копирование уже выполняется.")
         async with self._lock:
+            stage = "начало"
             try:
                 await utils.answer(message, "📦 Собираю резервную копию Hikka…")
+                stage = "ключ шифрования"
                 cipher = self._key(create=True)
+                stage = "приватный топик"
                 entity, topic_id = await self._forum()
+                stage = "база и модули"
                 snapshot = self._snapshot()
+                stage = "pip и архив"
                 encrypted, manifest = await asyncio.get_running_loop().run_in_executor(
                     None, self._package, snapshot, cipher, self._owner,
                 )
@@ -252,6 +321,7 @@ class MiMiBackupAllMod(loader.Module):
                     "Исходники: {} | Недоступно: {}\n"
                     "Размер: {:.2f} МиБ"
                 ).format(count, missing, len(encrypted) / 1048576)
+                stage = "отправка файла"
                 sent = await self._client.send_file(
                     entity, data, caption=caption, force_document=True,
                     reply_to=topic_id, parse_mode=None, silent=True,
@@ -265,15 +335,22 @@ class MiMiBackupAllMod(loader.Module):
                     "🔑 <code>.backupkey</code> — путь к ключу"
                 ).format(link, len(encrypted) / 1048576, count, missing))
             except ValueError as exc:
-                await utils.answer(message, "❌ " + html.escape(str(exc)))
+                await utils.answer(message, "❌ " + html.escape(stage + ": " + str(exc)))
+            except OSError as exc:
+                detail = "{}: {} {}".format(type(exc).__name__, exc.strerror or "", exc.filename or "")
+                await utils.answer(message, "❌ BackupAll: " + html.escape(stage + ": " + detail))
             except Exception as exc:
-                await utils.answer(message, "❌ BackupAll: " + html.escape(type(exc).__name__))
+                await utils.answer(message, "❌ BackupAll: " + html.escape(stage + ": " + type(exc).__name__))
 
     @loader.owner
     async def backupkeycmd(self, message):
         """Путь к локальному ключу (сохрани его отдельно)."""
         if message.chat_id != self._owner:
             return await utils.answer(message, "🔒 Только в Избранном.")
+        try:
+            self._key()
+        except (ValueError, OSError) as exc:
+            return await utils.answer(message, "❌ " + html.escape(str(exc)))
         await utils.answer(message, (
             "🔑 <b>Ключ шифрования</b>\n<code>{}</code>\n\n"
             "Скопируй файл через SFTP на отдельный защищённый носитель. "
