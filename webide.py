@@ -29,7 +29,7 @@ from .. import loader, utils
 class WebIDEMod(loader.Module):
     """Личный VS Code в браузере через code-server."""
     strings = {"name": "WebIDE"}
-    VERSION = "1.2.0"
+    VERSION = "1.3.0"
 
     def __init__(self):
         self.config = loader.ModuleConfig(
@@ -264,16 +264,37 @@ class WebIDEMod(loader.Module):
             url += "?folder=" + quote(str(folder), safe="")
         return url
 
-    async def _clone(self, repo):
-        if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9-]{0,38}/[A-Za-z0-9_.-]{1,100}", repo):
-            raise ValueError("Формат owner/repo")
-        owner, name = repo.split("/")
+    @staticmethod
+    def _repo_name(value):
+        value = value.strip()
+        if "://" in value:
+            p = urlsplit(value)
+            if (p.scheme != "https" or p.netloc.lower() != "github.com"
+                    or p.query or p.fragment):
+                raise ValueError("Нужна ссылка https://github.com/owner/repo")
+            value = p.path.strip("/")
+        if value.endswith(".git"):
+            value = value[:-4]
+        if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9-]{0,38}/[A-Za-z0-9_.-]{1,100}", value):
+            raise ValueError("Формат: ссылка GitHub или owner/repo")
+        owner, name = value.split("/")
         if name in (".", ".."):
             raise ValueError("Некорректное имя проекта")
+        return owner, name
+
+    async def _clone(self, repo):
+        owner, name = self._repo_name(repo)
+        repo = owner + "/" + name
         root = self._root()
-        dest = root / "projects" / (owner + "--" + name)
+        projects = root / "projects"
+        dest = projects / name
+        legacy = projects / (owner + "--" + name)
+        if legacy.exists() or legacy.is_symlink():
+            raise ValueError("Папка уже существует: " + legacy.name)
         if dest.exists() or dest.is_symlink():
-            raise ValueError("Проект уже существует: " + dest.name)
+            dest = legacy
+            if dest.exists() or dest.is_symlink():
+                raise ValueError("Папка уже существует: " + dest.name)
         git = shutil.which("git")
         if not git:
             raise ValueError("Git не установлен")
@@ -303,17 +324,17 @@ class WebIDEMod(loader.Module):
 
     @loader.owner
     async def idecmd(self, message):
-        """start | open [project] | stop | clone owner/repo | projects | status | help."""
-        if not message.out or message.sender_id != self._owner:
+        """start | open [project] | stop | clone <GitHub URL or owner/repo> | projects | status | help."""
+        if not message.out:
             return
         args = (utils.get_args_raw(message) or "").strip().split()
         action = args[0].lower() if args else "help"
         try:
             async with self._lock:
                 if action in ("start", "open") and len(args) <= 2:
-                    folder = None
+                    root = self._root()
+                    folder = root / "projects"
                     if len(args) == 2:
-                        root = self._root()
                         if not re.fullmatch(r"[A-Za-z0-9_.-]{1,150}", args[1]) or args[1] in (".", ".."):
                             raise ValueError("Некорректное имя проекта")
                         folder = root / "projects" / args[1]
@@ -340,7 +361,7 @@ class WebIDEMod(loader.Module):
                 elif action == "clone" and len(args) == 2:
                     await utils.answer(message, "📥 Клонирую проект…")
                     dest = await self._clone(args[1])
-                    out = "✅ Проект сохранён: <code>" + html.escape(dest.name) + "</code>\n<code>.ide open " + html.escape(dest.name) + "</code>"
+                    out = "✅ <code>projects/" + html.escape(dest.name) + "</code>"
                 elif action == "projects" and len(args) == 1:
                     root = self._root()
                     names = sorted(p.name for p in (root / "projects").iterdir() if p.is_dir() and not p.is_symlink())
@@ -351,10 +372,10 @@ class WebIDEMod(loader.Module):
                     if running:
                         out += "\nHealth: " + ("OK" if await self._health(self._port) else "нет ответа")
                 else:
-                    out = ("💻 <b>MiMi WebIDE v1.2</b>\n\n"
+                    out = ("💻 <b>MiMi WebIDE v1.3</b>\n\n"
                            "<code>.ide start</code> — запустить\n"
                            "<code>.ide open [проект]</code> — открыть\n"
-                           "<code>.ide clone owner/repo</code> — клонировать публичный репозиторий\n"
+                           "<code>.ide clone URL</code> — клонировать публичный GitHub-репозиторий\n"
                            "<code>.ide projects</code> — проекты\n"
                            "<code>.ide status</code> — состояние\n"
                            "<code>.ide stop</code> — остановить\n"
