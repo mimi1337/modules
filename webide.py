@@ -10,10 +10,18 @@ import shutil
 import signal
 import stat
 import time
+import tempfile
 from pathlib import Path
 from urllib.parse import urlsplit, quote, parse_qs
 
 import aiohttp
+try:
+    from herokutl.tl.types import MessageEntitySpoiler, MessageEntityTextUrl
+except ImportError:
+    try:
+        from hikkatl.tl.types import MessageEntitySpoiler, MessageEntityTextUrl
+    except ImportError:
+        from telethon.tl.types import MessageEntitySpoiler, MessageEntityTextUrl
 from .. import loader, utils
 
 
@@ -21,7 +29,7 @@ from .. import loader, utils
 class WebIDEMod(loader.Module):
     """Личный VS Code в браузере через code-server."""
     strings = {"name": "WebIDE"}
-    VERSION = "1.1.0"
+    VERSION = "1.2.0"
 
     def __init__(self):
         self.config = loader.ModuleConfig(
@@ -39,6 +47,7 @@ class WebIDEMod(loader.Module):
         self._started = 0
         self._port = None
         self._token_url = None
+        self._password = None
 
     async def client_ready(self):
         self._owner = (await self._client.get_me()).id
@@ -75,21 +84,31 @@ class WebIDEMod(loader.Module):
 
     def _config_path(self, root):
         p = root / "config.yaml"
-        if not p.exists():
-            fd = os.open(str(p), os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
-            with os.fdopen(fd, "w", encoding="utf-8") as out:
-                json.dump({"auth": "password", "password": secrets.token_urlsafe(32),
-                           "cert": False}, out)
-        if p.is_symlink() or not p.is_file() or p.stat().st_uid != os.geteuid() or p.stat().st_mode & 0o077:
-            raise ValueError("config.yaml должен принадлежать владельцу IDE и иметь права 600")
-        # Our JSON config is a valid YAML document. Refuse an unsafe edited config.
+        cfg = {}
+        if p.exists() or p.is_symlink():
+            if p.is_symlink() or not p.is_file() or p.stat().st_uid != os.geteuid() or p.stat().st_mode & 0o077:
+                raise ValueError("config.yaml должен принадлежать владельцу IDE и иметь права 600")
+            try:
+                cfg = json.loads(p.read_text(encoding="utf-8"))
+                if not isinstance(cfg, dict):
+                    raise ValueError()
+            except Exception:
+                raise ValueError("Используй исходный JSON-совместимый config.yaml")
+        # Generate a fresh secret for each actual code-server process.
+        password = secrets.token_urlsafe(24)
+        cfg.pop("hashed-password", None)
+        cfg.update({"auth": "password", "password": password, "cert": False})
+        fd, tmp = tempfile.mkstemp(prefix=".config-", dir=str(root))
         try:
-            cfg = json.loads(p.read_text(encoding="utf-8"))
-        except Exception:
-            raise ValueError("Используй исходный JSON-совместимый config.yaml")
-        if cfg.get("auth") != "password" or not isinstance(cfg.get("password"), str) or len(cfg["password"]) < 24:
-            raise ValueError("В config.yaml нужен пароль не короче 24 символов")
-        return p
+            with os.fdopen(fd, "w", encoding="utf-8") as out:
+                json.dump(cfg, out)
+                out.flush()
+                os.fsync(out.fileno())
+            os.replace(tmp, str(p))
+        finally:
+            if os.path.exists(tmp):
+                os.unlink(tmp)
+        return p, password
 
     def _running(self):
         return self._proc is not None and self._proc.returncode is None
@@ -163,7 +182,6 @@ class WebIDEMod(loader.Module):
         if not executable:
             raise ValueError("code-server не установлен. Инструкция: https://coder.com/docs/code-server/install")
         root = self._root()
-        cfg = self._config_path(root)
         port = int(self.config["port"])
         # Do not adopt or kill a different service already listening on the port.
         try:
@@ -176,7 +194,9 @@ class WebIDEMod(loader.Module):
             raise ValueError("Порт уже занят. Останови старую IDE или выбери другой port.")
         if self.config["instabox_access"] and port != 8765:
             raise ValueError("Instabox helper настроен только на порт 8765")
+        cfg, password = self._config_path(root)
         self._token_url = None
+        self._password = None
         bind = "0.0.0.0" if self.config["docker_bind"] or self.config["instabox_access"] else "127.0.0.1"
         self._proc = await asyncio.create_subprocess_exec(
             executable, "--config", str(cfg), "--auth", "password",
@@ -194,6 +214,7 @@ class WebIDEMod(loader.Module):
                 if not self._running():
                     raise ValueError("code-server завершился. Проверь версию и зависимости.")
                 if await self._health(port):
+                    self._password = password
                     return
                 await asyncio.sleep(1)
             raise ValueError("code-server не ответил на /healthz")
@@ -202,6 +223,7 @@ class WebIDEMod(loader.Module):
             raise
 
     async def _stop(self):
+        self._password = None
         p = self._proc
         if p is None:
             return
@@ -300,11 +322,17 @@ class WebIDEMod(loader.Module):
                     await self._start()
                     await self._open_access()
                     url = self._url(folder)
-                    out = "💻 <b>MiMi WebIDE</b>\n✅ code-server запущен\n<a href=\"" + html.escape(url, quote=True) + "\">Открыть VS Code</a>"
-                    if self.config["instabox_access"]:
-                        out += "\n🔐 Временная приватная ссылка. .ide stop отзывает доступ. Не пересылай ссылку посторонним: токен виден участникам чата."
-                    elif not self.config["public_url"]:
-                        out += "\n🔒 Локальный адрес: нужен SSH forwarding или настроенный HTTPS proxy."
+                    if not self._password:
+                        raise ValueError("Пароль сессии недоступен. Выполни .ide stop и .ide start.")
+                    label = "Открыть VS Code"
+                    prefix = label + "\nПароль: "
+                    text = prefix + self._password
+                    # Telegram native spoiler entities, independent of Markdown dialect.
+                    entities = [
+                        MessageEntityTextUrl(offset=0, length=len(label), url=url),
+                        MessageEntitySpoiler(offset=len(prefix), length=len(self._password)),
+                    ]
+                    return await message.edit(text, formatting_entities=entities, link_preview=False)
                 elif action == "stop" and len(args) == 1:
                     revoke = self.config["instabox_access"] or bool(self._token_url)
                     await self._close()
@@ -323,7 +351,7 @@ class WebIDEMod(loader.Module):
                     if running:
                         out += "\nHealth: " + ("OK" if await self._health(self._port) else "нет ответа")
                 else:
-                    out = ("💻 <b>MiMi WebIDE v1.1</b>\n\n"
+                    out = ("💻 <b>MiMi WebIDE v1.2</b>\n\n"
                            "<code>.ide start</code> — запустить\n"
                            "<code>.ide open [проект]</code> — открыть\n"
                            "<code>.ide clone owner/repo</code> — клонировать публичный репозиторий\n"
@@ -331,7 +359,7 @@ class WebIDEMod(loader.Module):
                            "<code>.ide status</code> — состояние\n"
                            "<code>.ide stop</code> — остановить\n"
                            "<code>.config WebIDE</code> — настройки\n\n"
-                           "Пароль хранится в config.yaml в root. Не публикуется в Telegram. "
+                           "Новый пароль при каждом запуске процесса; .ide open использует текущий. Пароль выводится спойлером. "
                            "IDE запускается отдельным процессом, но не является песочницей: её терминал имеет права пользователя Hikka. "
                            "Instabox: host helper выдаёт новую ссылку при запуске и отзывает её при .ide stop. Закрытие вкладки не останавливает IDE. Без helper нужен защищённый прокси или SSH forwarding.")
             await utils.answer(message, out, link_preview=False)
